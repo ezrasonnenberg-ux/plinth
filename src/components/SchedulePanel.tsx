@@ -4,15 +4,7 @@ import { useMemo } from "react";
 import { Download, X } from "lucide-react";
 import type { BimModel } from "@/lib/bim/types";
 import { buildSchedules, schedulesToCsv, summarize } from "@/lib/bim/quantities";
-
-export function downloadText(filename: string, text: string, mime = "text/plain") {
-  const url = URL.createObjectURL(new Blob([text], { type: mime }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
+import { downloadText } from "@/lib/download";
 
 export default function SchedulePanel({
   model,

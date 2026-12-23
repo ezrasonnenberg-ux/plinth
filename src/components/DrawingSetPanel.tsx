@@ -6,7 +6,7 @@ import type { BimModel } from "@/lib/bim/types";
 import { buildSheetSet } from "@/lib/bim/drawings";
 import { sheetSvg, setToDxf, setToHtml } from "@/lib/bim/drawings/svg";
 import { META_KEYS, type SheetMeta } from "@/lib/bim/drawings/types";
-import { downloadText } from "./SchedulePanel";
+import { downloadText } from "@/lib/download";
 
 /**
  * The issued drawing set: a cover & index, a plan per level, two sections, four

@@ -34,7 +34,7 @@ import Viewport from "./Viewport";
 import AiPanel from "./AiPanel";
 import PropertiesPanel from "./PropertiesPanel";
 import ProjectPanel from "./ProjectPanel";
-import SchedulePanel, { downloadText } from "./SchedulePanel";
+import SchedulePanel from "./SchedulePanel";
 import DrawingSetPanel from "./DrawingSetPanel";
 import HelpPanel from "./HelpPanel";
 import { NumberField, Segmented, SelectField, Toggle } from "./ui";
@@ -69,6 +69,7 @@ import { dist, findElement, removeElement } from "@/lib/bim/rules";
 import { uid } from "@/lib/bim/id";
 import { modelToIfc } from "@/lib/bim/ifc";
 import type { SheetMeta } from "@/lib/bim/drawings/types";
+import { downloadText } from "@/lib/download";
 
 type SaveState = "saved" | "pending" | "saving" | "error";
 

@@ -1,4 +1,6 @@
 import { uid } from "./id";
+import type { BimOp, RejectedOp } from "./opTypes";
+export type { BimOp, RejectedOp } from "./opTypes";
 import {
   OPENING_PRESETS,
   WALL_TYPES,
@@ -29,65 +31,6 @@ import { dist, openingIssue, polygonArea, removeElement, wallVector } from "./ru
  * exactly like a manual one (one undo step, marks re-numbered, geometry
  * regenerated, schedules updated).
  */
-
-export type BimOp =
-  | { op: "add_level"; key?: string; name: string; elevation: number }
-  | { op: "update_level"; level: string; name?: string; elevation?: number }
-  | { op: "delete_level"; level: string }
-  | {
-      op: "add_wall";
-      key?: string;
-      level?: string;
-      start: Vec2;
-      end: Vec2;
-      height?: number;
-      wallType?: string;
-    }
-  | {
-      op: "add_column";
-      key?: string;
-      level?: string;
-      position: Vec2;
-      width?: number;
-      depth?: number;
-      height?: number;
-    }
-  | { op: "add_slab"; key?: string; level?: string; points: Vec2[]; thickness?: number }
-  | {
-      op: "add_roof";
-      key?: string;
-      level?: string;
-      points: Vec2[];
-      rise?: number;
-      overhang?: number;
-    }
-  | {
-      op: "add_opening";
-      key?: string;
-      host: string;
-      kind: "door" | "window";
-      preset?: string;
-      offset?: number;
-      width?: number;
-      height?: number;
-      sill?: number;
-    }
-  | {
-      op: "add_room";
-      key?: string;
-      level?: string;
-      x0: number;
-      z0: number;
-      x1: number;
-      z1: number;
-      height?: number;
-      wallType?: string;
-      slab?: boolean;
-      roof?: boolean;
-      pad?: number;
-    }
-  | { op: "update_element"; target: string; patch: Record<string, unknown> }
-  | { op: "delete_elements"; targets: string[] };
 
 /** Defaults mirror the editor's tool options so AI-built elements look familiar. */
 export const OP_DEFAULTS = {
@@ -179,12 +122,6 @@ const UPDATE_FIELDS: Record<BimElement["type"], string[]> = {
   run: ["points", "elevation", "slope", "typeId", "level", "levelId"],
   device: ["position", "elevation", "offset", "typeId", "level", "levelId"],
 };
-
-export interface RejectedOp {
-  index: number;
-  op: string;
-  reason: string;
-}
 
 export interface SanitizeResult {
   ops: BimOp[];

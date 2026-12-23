@@ -1,4 +1,4 @@
-import type { BimOp, RejectedOp } from "../bim/ops";
+import type { BimOp, RejectedOp } from "../bim/opTypes";
 
 export type AiProviderId = "openai" | "anthropic" | "google" | "openai-compatible";
 
