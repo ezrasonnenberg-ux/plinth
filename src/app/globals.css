@@ -1,0 +1,109 @@
+@import "tailwindcss";
+
+html {
+  scroll-behavior: smooth;
+}
+
+::selection {
+  background: #2563eb;
+  color: #fff;
+}
+
+/* Blueprint grid + glow used behind the home-page hero and the dark bands. */
+.bg-blueprint {
+  background-image:
+    linear-gradient(to right, rgb(148 163 184 / 0.14) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(148 163 184 / 0.14) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+
+/* Faint blueprint grid on light paper, behind the template plan previews. */
+.bg-blueprint-light {
+  background-image:
+    linear-gradient(to right, rgb(37 99 235 / 0.1) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(37 99 235 / 0.1) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+.hero-glow {
+  background:
+    radial-gradient(60% 70% at 75% 35%, rgb(37 99 235 / 0.38), transparent 70%),
+    radial-gradient(45% 55% at 15% 10%, rgb(56 189 248 / 0.16), transparent 70%);
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-rise {
+  animation: rise 0.7s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-rise {
+    animation: none;
+  }
+}
+
+/* A drawing sheet in the preview: the exported SVG always fills its paper. */
+.sheet-preview svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* The drawing set is the one thing meant to leave the screen. */
+@media print {
+  @page {
+    size: landscape;
+    margin: 10mm;
+  }
+  body {
+    background: #fff;
+  }
+  body * {
+    visibility: hidden;
+  }
+  .sheet-printable,
+  .sheet-printable * {
+    visibility: visible;
+  }
+  .sheet-printable {
+    position: absolute !important;
+    inset: 0 auto auto 0 !important;
+    width: 100% !important;
+    height: auto !important;
+    background: #fff !important;
+    backdrop-filter: none !important;
+  }
+  .sheet-printable > div {
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  /* the index and the issue fields stay on screen – only the sheet goes to paper */
+  .sheet-printable .sheet-scroll {
+    display: block !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  .sheet-printable .sheet-preview {
+    width: 100% !important;
+    max-width: none !important;
+    box-shadow: none !important;
+  }
+  .sheet-printable svg {
+    width: 100% !important;
+    height: auto !important;
+    box-shadow: none !important;
+  }
+}
