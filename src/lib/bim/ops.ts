@@ -399,6 +399,870 @@ function resolveWallType(ref?: string): WallType | null {
   return WALL_TYPES.find((t) => t.name.toLowerCase().includes(r)) ?? null;
 }
 
+// ---------------------------------------------------------------------------
+// Apply side: a typed context shared by the per-operation handlers below.
+// ---------------------------------------------------------------------------
+
+/**
+ * Mutable working state for one `applyOps` call.
+ *
+ * Handlers read and replace `model`, record summaries, resolve references and
+ * report skips through this object, so no handler needs to know about the loop
+ * or the input/output plumbing.
+ */
+interface OpContext {
+  model: BimModel;
+  readonly applied: AppliedOp[];
+  readonly skipped: SkippedOp[];
+  readonly elementRefs: Map<string, string>;
+  readonly levelRefs: Map<string, string>;
+  readonly opts: ApplyOpsOptions;
+  changed: boolean;
+  focusLevelId: string | null;
+  selectId: string | null;
+  /** Index of the operation currently being applied (used by `skip`). */
+  index: number;
+  /** Name of the operation currently being applied (used by `skip`). */
+  opName: string;
+  marks(): Map<string, string>;
+  markOf(id: string): string;
+  record(entry: AppliedOp): void;
+  skip(reason: string): void;
+  resolveLevel(ref?: string): Level | null;
+  resolveElement(ref: string): BimElement | null;
+}
+
+/** Build the mutable context for one `applyOps` run. */
+function createOpContext(input: BimModel, opts: ApplyOpsOptions): OpContext {
+  const context: OpContext = {
+    // Shallow copy so a rejected edit never mutates the caller's model.
+    model: {
+      levels: input.levels.map((level) => ({ ...level })),
+      elements: input.elements.map((element) => ({ ...element })),
+    },
+    applied: [],
+    skipped: [],
+    elementRefs: new Map(),
+    levelRefs: new Map(),
+    opts,
+    changed: false,
+    focusLevelId: null,
+    selectId: null,
+    index: 0,
+    opName: "",
+    marks: () => computeMarks(context.model),
+    markOf: (id) => context.marks().get(id) ?? id,
+    record: (entry) => {
+      context.applied.push(entry);
+      if (!context.focusLevelId && entry.levelId) context.focusLevelId = entry.levelId;
+      if (!context.selectId && entry.kind === "add" && entry.elementIds?.length) {
+        context.selectId = entry.elementIds[0];
+      }
+    },
+    skip: (reason) => {
+      context.skipped.push({ index: context.index, op: context.opName, reason });
+    },
+    resolveLevel: (ref) => {
+      if (typeof ref !== "string" || !ref.trim()) {
+        const active = context.opts.activeLevelId
+          ? context.model.levels.find((level) => level.id === context.opts.activeLevelId)
+          : undefined;
+        return active ?? [...context.model.levels].sort((a, b) => a.elevation - b.elevation)[0] ?? null;
+      }
+      const key = ref.trim();
+      const keyed = context.levelRefs.get(key);
+      if (keyed) {
+        const level = context.model.levels.find((candidate) => candidate.id === keyed);
+        if (level) return level;
+      }
+      const byId = context.model.levels.find((level) => level.id === key);
+      if (byId) return byId;
+      const lower = key.toLowerCase();
+      const normalize = (name: string) => name.trim().toLowerCase().replace(/^level\s*/, "");
+      return (
+        context.model.levels.find((level) => level.name.trim().toLowerCase() === lower) ??
+        context.model.levels.find((level) => normalize(level.name) === normalize(key)) ??
+        null
+      );
+    },
+    resolveElement: (ref) => {
+      if (typeof ref !== "string") return null;
+      const key = ref.trim();
+      const keyed = context.elementRefs.get(key);
+      if (keyed) {
+        const hit = context.model.elements.find((element) => element.id === keyed);
+        if (hit) return hit;
+      }
+      const byId = context.model.elements.find((element) => element.id === key);
+      if (byId) return byId;
+      const upper = key.toUpperCase();
+      for (const [id, mark] of context.marks()) {
+        if (mark.toUpperCase() === upper) {
+          return context.model.elements.find((element) => element.id === id) ?? null;
+        }
+      }
+      return null;
+    },
+  };
+  return context;
+}
+
+
+// ---------------------------------------------------------------------------
+// Level handlers
+// ---------------------------------------------------------------------------
+
+type AddLevelOp = Extract<BimOp, { op: "add_level" }>;
+type UpdateLevelOp = Extract<BimOp, { op: "update_level" }>;
+type DeleteLevelOp = Extract<BimOp, { op: "delete_level" }>;
+type AddWallOp = Extract<BimOp, { op: "add_wall" }>;
+type AddColumnOp = Extract<BimOp, { op: "add_column" }>;
+type AddSlabOp = Extract<BimOp, { op: "add_slab" }>;
+type AddRoofOp = Extract<BimOp, { op: "add_roof" }>;
+type AddOpeningOp = Extract<BimOp, { op: "add_opening" }>;
+type AddRoomOp = Extract<BimOp, { op: "add_room" }>;
+type UpdateElementOp = Extract<BimOp, { op: "update_element" }>;
+type DeleteElementsOp = Extract<BimOp, { op: "delete_elements" }>;
+
+/** `add_level`: append a new named level. */
+function applyAddLevel(op: AddLevelOp, ctx: OpContext) {
+  if (typeof op.name !== "string" || !op.name.trim()) {
+    ctx.skip("Level name is required");
+    return;
+  }
+  if (!isNum(op.elevation)) {
+    ctx.skip("Level elevation must be a number");
+    return;
+  }
+  const name = op.name.trim().slice(0, 80);
+  if (ctx.model.levels.some((level) => level.name.trim().toLowerCase() === name.toLowerCase())) {
+    ctx.skip(`A level named "${name}" already exists`);
+    return;
+  }
+  const id = uid("lvl-");
+  const level: Level = { id, name, elevation: round3(op.elevation) };
+  ctx.model = { ...ctx.model, levels: [...ctx.model.levels, level] };
+  if (op.key) ctx.levelRefs.set(op.key, id);
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "add",
+    summary: `Add level "${name}" at ${fmt(level.elevation)} m`,
+    levelId: id,
+  });
+  ctx.changed = true;
+}
+
+/** `update_level`: rename and/or re-elevate an existing level. */
+function applyUpdateLevel(op: UpdateLevelOp, ctx: OpContext) {
+  const level = ctx.resolveLevel(op.level);
+  if (!level) {
+    ctx.skip(`Unknown level "${op.level}"`);
+    return;
+  }
+  const next: Level = { ...level };
+  if (op.name !== undefined) {
+    if (typeof op.name !== "string" || !op.name.trim()) {
+      ctx.skip("Level name must be a non-empty string");
+      return;
+    }
+    const name = op.name.trim().slice(0, 80);
+    const duplicate = ctx.model.levels.some(
+      (candidate) => candidate.id !== level.id && candidate.name.trim().toLowerCase() === name.toLowerCase(),
+    );
+    if (duplicate) {
+      ctx.skip(`Another level is already named "${name}"`);
+      return;
+    }
+    next.name = name;
+  }
+  if (op.elevation !== undefined) {
+    if (!isNum(op.elevation)) {
+      ctx.skip("Level elevation must be a number");
+      return;
+    }
+    next.elevation = round3(op.elevation);
+  }
+  const diff = changedFields(level, next);
+  if (diff.length === 0) {
+    ctx.skip("Level update does not change anything");
+    return;
+  }
+  ctx.model = {
+    ...ctx.model,
+    levels: ctx.model.levels.map((candidate) => (candidate.id === next.id ? next : candidate)),
+  };
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "update",
+    summary: `Update level "${next.name}" (${diff.join(", ")})`,
+    levelId: next.id,
+  });
+  ctx.changed = true;
+}
+
+/** `delete_level`: remove a level together with every element that lives on it. */
+function applyDeleteLevel(op: DeleteLevelOp, ctx: OpContext) {
+  const level = ctx.resolveLevel(op.level);
+  if (!level) {
+    ctx.skip(`Unknown level "${op.level}"`);
+    return;
+  }
+  if (ctx.model.levels.length <= 1) {
+    ctx.skip("Cannot delete the only level");
+    return;
+  }
+  const count = ctx.model.elements.filter((element) => element.levelId === level.id).length;
+  ctx.model = {
+    levels: ctx.model.levels.filter((candidate) => candidate.id !== level.id),
+    elements: ctx.model.elements.filter((element) => element.levelId !== level.id),
+  };
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "delete",
+    summary: `Delete level "${level.name}"${count ? ` and its ${count} element(s)` : ""}`,
+    levelId: level.id,
+  });
+  ctx.changed = true;
+}
+
+
+// ---------------------------------------------------------------------------
+// Add-element handlers
+// ---------------------------------------------------------------------------
+
+/** `add_wall`: place a straight wall on a level. */
+function applyAddWall(op: AddWallOp, ctx: OpContext) {
+  const level = ctx.resolveLevel(op.level);
+  if (!level) {
+    ctx.skip(`Unknown level "${op.level ?? "active"}"`);
+    return;
+  }
+  const wallType = resolveWallType(op.wallType);
+  if (!wallType) {
+    ctx.skip(`Unknown wall type "${op.wallType}"`);
+    return;
+  }
+  if (!isVec(op.start) || !isVec(op.end)) {
+    ctx.skip("Wall start and end must be [x, z] number pairs");
+    return;
+  }
+  const start = normVec(op.start);
+  const end = normVec(op.end);
+  if (dist(start, end) < 0.1) {
+    ctx.skip("Wall is too short (minimum 0.1 m)");
+    return;
+  }
+  const id = uid("w-");
+  const height = round3(clamp(numOr(op.height, OP_DEFAULTS.wallHeight), 0.3, 50));
+  const wall: WallEl = { id, type: "wall", levelId: level.id, typeId: wallType.id, start, end, height };
+  ctx.model = { ...ctx.model, elements: [...ctx.model.elements, wall] };
+  if (op.key) ctx.elementRefs.set(op.key, id);
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "add",
+    summary: `Add wall ${ctx.markOf(id)} (${wallType.name}, ${fmt(height)} m high) on ${level.name}`,
+    elementIds: [id],
+    levelId: level.id,
+  });
+  ctx.changed = true;
+}
+
+/** `add_column`: place a rectangular column on a level. */
+function applyAddColumn(op: AddColumnOp, ctx: OpContext) {
+  const level = ctx.resolveLevel(op.level);
+  if (!level) {
+    ctx.skip(`Unknown level "${op.level ?? "active"}"`);
+    return;
+  }
+  if (!isVec(op.position)) {
+    ctx.skip("Column position must be [x, z] with two numbers");
+    return;
+  }
+  const id = uid("c-");
+  const column: ColumnEl = {
+    id,
+    type: "column",
+    levelId: level.id,
+    position: normVec(op.position),
+    width: round3(clamp(numOr(op.width, OP_DEFAULTS.column.width), 0.05, 5)),
+    depth: round3(clamp(numOr(op.depth, OP_DEFAULTS.column.depth), 0.05, 5)),
+    height: round3(clamp(numOr(op.height, OP_DEFAULTS.column.height), 0.3, 50)),
+  };
+  ctx.model = { ...ctx.model, elements: [...ctx.model.elements, column] };
+  if (op.key) ctx.elementRefs.set(op.key, id);
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "add",
+    summary: `Add column ${ctx.markOf(id)} (${fmt(column.width)} × ${fmt(column.depth)} × ${fmt(column.height)} m) on ${level.name}`,
+    elementIds: [id],
+    levelId: level.id,
+  });
+  ctx.changed = true;
+}
+
+/** `add_slab`: place a horizontal slab from its footprint. */
+function applyAddSlab(op: AddSlabOp, ctx: OpContext) {
+  const level = ctx.resolveLevel(op.level);
+  if (!level) {
+    ctx.skip(`Unknown level "${op.level ?? "active"}"`);
+    return;
+  }
+  if (!Array.isArray(op.points) || !op.points.every(isVec)) {
+    ctx.skip("Slab points must be [x, z] number pairs");
+    return;
+  }
+  const points = cleanPoints(op.points);
+  if (points.length < 3 || polygonArea(points) < 0.01) {
+    ctx.skip("Slab needs a non-degenerate footprint (3+ distinct corner points)");
+    return;
+  }
+  const id = uid("s-");
+  const slab: SlabEl = {
+    id,
+    type: "slab",
+    levelId: level.id,
+    points,
+    thickness: round3(clamp(numOr(op.thickness, OP_DEFAULTS.slabThickness), 0.05, 2)),
+  };
+  ctx.model = { ...ctx.model, elements: [...ctx.model.elements, slab] };
+  if (op.key) ctx.elementRefs.set(op.key, id);
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "add",
+    summary: `Add slab ${ctx.markOf(id)} (${fmt(polygonArea(points))} m², ${fmt(slab.thickness)} m thick) on ${level.name}`,
+    elementIds: [id],
+    levelId: level.id,
+  });
+  ctx.changed = true;
+}
+
+/** `add_roof`: place a hipped roof from its footprint. */
+function applyAddRoof(op: AddRoofOp, ctx: OpContext) {
+  const level = ctx.resolveLevel(op.level);
+  if (!level) {
+    ctx.skip(`Unknown level "${op.level ?? "active"}"`);
+    return;
+  }
+  if (!Array.isArray(op.points) || !op.points.every(isVec)) {
+    ctx.skip("Roof points must be [x, z] number pairs");
+    return;
+  }
+  const points = cleanPoints(op.points);
+  if (points.length < 3 || polygonArea(points) < 0.01) {
+    ctx.skip("Roof needs a non-degenerate footprint (3+ distinct corner points)");
+    return;
+  }
+  const id = uid("r-");
+  const roof: RoofEl = {
+    id,
+    type: "roof",
+    levelId: level.id,
+    points,
+    rise: round3(clamp(numOr(op.rise, OP_DEFAULTS.roofRise), 0.3, 20)),
+    overhang: round3(clamp(numOr(op.overhang, OP_DEFAULTS.roofOverhang), 0, 5)),
+  };
+  ctx.model = { ...ctx.model, elements: [...ctx.model.elements, roof] };
+  if (op.key) ctx.elementRefs.set(op.key, id);
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "add",
+    summary: `Add roof ${ctx.markOf(id)} (${fmt(polygonArea(points))} m² footprint, rise ${fmt(roof.rise)} m) on ${level.name}`,
+    elementIds: [id],
+    levelId: level.id,
+  });
+  ctx.changed = true;
+}
+
+
+/** `add_opening`: host a door or window on an existing wall. */
+function applyAddOpening(op: AddOpeningOp, ctx: OpContext) {
+  if (op.kind !== "door" && op.kind !== "window") {
+    ctx.skip("Opening kind must be 'door' or 'window'");
+    return;
+  }
+  if (typeof op.host !== "string" || !op.host.trim()) {
+    ctx.skip("Opening needs a host wall");
+    return;
+  }
+  const host = ctx.resolveElement(op.host);
+  if (!host) {
+    ctx.skip(`Unknown host wall "${op.host}"`);
+    return;
+  }
+  if (!isWall(host)) {
+    ctx.skip(`"${op.host}" is not a wall — doors and windows can only be hosted on walls`);
+    return;
+  }
+  const preset = op.preset
+    ? OPENING_PRESETS[op.kind].find((candidate) => candidate.id === op.preset)
+    : undefined;
+  if (op.preset && !preset) {
+    ctx.skip(`Unknown ${op.kind} preset "${op.preset}"`);
+    return;
+  }
+  const fallback = op.kind === "door" ? OPENING_PRESETS.door[0] : OPENING_PRESETS.window[0];
+  const width = round3(clamp(numOr(op.width, preset?.width ?? fallback.width), 0.1, 10));
+  const height = round3(clamp(numOr(op.height, preset?.height ?? fallback.height), 0.2, 10));
+  const sill =
+    op.kind === "door"
+      ? 0
+      : round3(clamp(numOr(op.sill, preset?.sill ?? fallback.sill), 0.05, 10));
+  const { len } = wallVector(host);
+  // Default to the middle of the wall when no offset is given.
+  const offset = isNum(op.offset) ? round3(op.offset) : round3(len / 2);
+  const id = uid("o-");
+  const candidate: OpeningEl = {
+    id,
+    type: op.kind,
+    levelId: host.levelId,
+    hostId: host.id,
+    offset,
+    width,
+    height,
+    sill,
+  };
+  const siblings = ctx.model.elements.filter(isOpening);
+  const issue = openingIssue(host, siblings, candidate);
+  if (issue) {
+    ctx.skip(
+      `${issue} (wall is ${fmt(len)} m long; opening is ${fmt(width)} m wide at offset ${fmt(offset)} m)`,
+    );
+    return;
+  }
+  ctx.model = { ...ctx.model, elements: [...ctx.model.elements, candidate] };
+  if (op.key) ctx.elementRefs.set(op.key, id);
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "add",
+    summary: `Add ${op.kind} ${ctx.markOf(id)} (${fmt(width)} × ${fmt(height)} m) to wall ${ctx.markOf(host.id)}`,
+    elementIds: [id],
+    levelId: host.levelId,
+  });
+  ctx.changed = true;
+}
+
+
+/** `add_room`: four walls around an axis-aligned rectangle, plus optional slab/roof. */
+function applyAddRoom(op: AddRoomOp, ctx: OpContext) {
+  const level = ctx.resolveLevel(op.level);
+  if (!level) {
+    ctx.skip(`Unknown level "${op.level ?? "active"}"`);
+    return;
+  }
+  const wallType = resolveWallType(op.wallType);
+  if (!wallType) {
+    ctx.skip(`Unknown wall type "${op.wallType}"`);
+    return;
+  }
+  if (![op.x0, op.z0, op.x1, op.z1].every(isNum)) {
+    ctx.skip("Room coordinates x0, z0, x1, z1 must be numbers");
+    return;
+  }
+  // Normalise the corner order so x0/z0 is always the minimum corner.
+  const x0 = Math.min(op.x0, op.x1);
+  const x1 = Math.max(op.x0, op.x1);
+  const z0 = Math.min(op.z0, op.z1);
+  const z1 = Math.max(op.z0, op.z1);
+  const roomWidth = round3(x1 - x0);
+  const roomDepth = round3(z1 - z0);
+  if (roomWidth < 0.5 || roomDepth < 0.5) {
+    ctx.skip("Room must be at least 0.5 × 0.5 m");
+    return;
+  }
+  const height = round3(clamp(numOr(op.height, OP_DEFAULTS.roomHeight), 0.3, 50));
+  const corners: { suffix: string; start: Vec2; end: Vec2 }[] = [
+    { suffix: "s", start: [x0, z0], end: [x1, z0] },
+    { suffix: "e", start: [x1, z0], end: [x1, z1] },
+    { suffix: "n", start: [x1, z1], end: [x0, z1] },
+    { suffix: "w", start: [x0, z1], end: [x0, z0] },
+  ];
+  const wallIds: string[] = [];
+  for (const corner of corners) {
+    const id = uid("w-");
+    const wall: WallEl = {
+      id,
+      type: "wall",
+      levelId: level.id,
+      typeId: wallType.id,
+      start: corner.start,
+      end: corner.end,
+      height,
+    };
+    ctx.model = { ...ctx.model, elements: [...ctx.model.elements, wall] };
+    if (op.key) ctx.elementRefs.set(`${op.key}:${corner.suffix}`, id);
+    wallIds.push(id);
+  }
+  let slabId: string | null = null;
+  if (op.slab !== false) {
+    const pad = numOr(op.pad, OP_DEFAULTS.roomSlabPad);
+    slabId = uid("s-");
+    const slab: SlabEl = {
+      id: slabId,
+      type: "slab",
+      levelId: level.id,
+      points: [
+        [x0 - pad, z0 - pad],
+        [x1 + pad, z0 - pad],
+        [x1 + pad, z1 + pad],
+        [x0 + pad, z1 + pad],
+      ],
+      thickness: OP_DEFAULTS.slabThickness,
+    };
+    ctx.model = { ...ctx.model, elements: [...ctx.model.elements, slab] };
+    if (op.key) ctx.elementRefs.set(`${op.key}:slab`, slabId);
+  }
+  let roofId: string | null = null;
+  if (op.roof) {
+    const pad = numOr(op.pad, OP_DEFAULTS.roomSlabPad);
+    roofId = uid("r-");
+    const roof: RoofEl = {
+      id: roofId,
+      type: "roof",
+      levelId: level.id,
+      points: [
+        [x0 - pad, z0 - pad],
+        [x1 + pad, z0 - pad],
+        [x1 + pad, z1 + pad],
+        [x0 + pad, z1 + pad],
+      ],
+      rise: OP_DEFAULTS.roofRise,
+      overhang: OP_DEFAULTS.roofOverhang,
+    };
+    ctx.model = { ...ctx.model, elements: [...ctx.model.elements, roof] };
+    if (op.key) ctx.elementRefs.set(`${op.key}:roof`, roofId);
+  }
+  if (op.key) ctx.elementRefs.set(op.key, wallIds[0]);
+  const extras = [op.slab !== false ? "slab" : "", op.roof ? "roof" : ""].filter(Boolean);
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "add",
+    summary: `Add room ${fmt(roomWidth)} × ${fmt(roomDepth)} m on ${level.name} (4 ${wallType.name.toLowerCase()} walls${extras.length ? `, ${extras.join(", ")}` : ""})`,
+    elementIds: [...wallIds, ...(slabId ? [slabId] : []), ...(roofId ? [roofId] : [])],
+    levelId: level.id,
+  });
+  ctx.changed = true;
+}
+
+
+// ---------------------------------------------------------------------------
+// update_element type handlers
+// ---------------------------------------------------------------------------
+
+/** Patch a wall; a level change cascades to openings and devices hosted on it. */
+function updateWall(wall: WallEl, patch: Record<string, unknown>, targetLevel: Level | null, ctx: OpContext) {
+  const next: WallEl = { ...wall };
+  if (isNum(patch.height)) next.height = round3(clamp(patch.height, 0.3, 50));
+  if (isVec(patch.start)) next.start = normVec(patch.start);
+  if (isVec(patch.end)) next.end = normVec(patch.end);
+  const typeRef =
+    typeof patch.wallType === "string"
+      ? patch.wallType
+      : typeof patch.typeId === "string"
+        ? patch.typeId
+        : undefined;
+  if (typeRef !== undefined) {
+    const wallType = resolveWallType(typeRef);
+    if (!wallType) {
+      ctx.skip(`Unknown wall type "${typeRef}"`);
+      return;
+    }
+    next.typeId = wallType.id;
+  }
+  if (targetLevel) next.levelId = targetLevel.id;
+  if (dist(next.start, next.end) < 0.1) {
+    ctx.skip("Wall would become too short (minimum 0.1 m)");
+    return;
+  }
+  const diff = changedFields(wall, next);
+  if (diff.length === 0) {
+    ctx.skip("Update does not change the wall");
+    return;
+  }
+  ctx.model = {
+    ...ctx.model,
+    elements: ctx.model.elements.map((element) => {
+      if (element.id === wall.id) return next;
+      if (targetLevel && (isOpening(element) || isDevice(element)) && element.hostId === wall.id) {
+        return { ...element, levelId: targetLevel.id };
+      }
+      return element;
+    }),
+  };
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "update",
+    summary: `Update ${ctx.markOf(wall.id)} (wall: ${diff.join(", ")})`,
+    elementIds: [wall.id],
+    levelId: next.levelId,
+  });
+  ctx.changed = true;
+}
+
+/** Patch a column's position, section or height. */
+function updateColumn(column: ColumnEl, patch: Record<string, unknown>, targetLevel: Level | null, ctx: OpContext) {
+  const next: ColumnEl = { ...column };
+  if (isVec(patch.position)) next.position = normVec(patch.position);
+  if (isNum(patch.width)) next.width = round3(clamp(patch.width, 0.05, 5));
+  if (isNum(patch.depth)) next.depth = round3(clamp(patch.depth, 0.05, 5));
+  if (isNum(patch.height)) next.height = round3(clamp(patch.height, 0.3, 50));
+  if (targetLevel) next.levelId = targetLevel.id;
+  const diff = changedFields(column, next);
+  if (diff.length === 0) {
+    ctx.skip("Update does not change the column");
+    return;
+  }
+  ctx.model = {
+    ...ctx.model,
+    elements: ctx.model.elements.map((element) => (element.id === column.id ? next : element)),
+  };
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "update",
+    summary: `Update ${ctx.markOf(column.id)} (column: ${diff.join(", ")})`,
+    elementIds: [column.id],
+    levelId: next.levelId,
+  });
+  ctx.changed = true;
+}
+
+
+/** Patch a slab's footprint or thickness. */
+function updateSlab(slab: SlabEl, patch: Record<string, unknown>, targetLevel: Level | null, ctx: OpContext) {
+  const next: SlabEl = { ...slab };
+  if (Array.isArray(patch.points) && patch.points.every(isVec)) {
+    const points = cleanPoints(patch.points as Vec2[]);
+    if (points.length < 3 || polygonArea(points) < 0.01) {
+      ctx.skip("Slab footprint would become invalid (3+ distinct corners needed)");
+      return;
+    }
+    next.points = points;
+  }
+  if (isNum(patch.thickness)) next.thickness = round3(clamp(patch.thickness, 0.05, 2));
+  if (targetLevel) next.levelId = targetLevel.id;
+  const diff = changedFields(slab, next);
+  if (diff.length === 0) {
+    ctx.skip("Update does not change the slab");
+    return;
+  }
+  ctx.model = {
+    ...ctx.model,
+    elements: ctx.model.elements.map((element) => (element.id === slab.id ? next : element)),
+  };
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "update",
+    summary: `Update ${ctx.markOf(slab.id)} (slab: ${diff.join(", ")})`,
+    elementIds: [slab.id],
+    levelId: next.levelId,
+  });
+  ctx.changed = true;
+}
+
+/** Patch a roof's footprint, rise or overhang. */
+function updateRoof(roof: RoofEl, patch: Record<string, unknown>, targetLevel: Level | null, ctx: OpContext) {
+  const next: RoofEl = { ...roof };
+  if (Array.isArray(patch.points) && patch.points.every(isVec)) {
+    const points = cleanPoints(patch.points as Vec2[]);
+    if (points.length < 3 || polygonArea(points) < 0.01) {
+      ctx.skip("Roof footprint would become invalid (3+ distinct corners needed)");
+      return;
+    }
+    next.points = points;
+  }
+  if (isNum(patch.rise)) next.rise = round3(clamp(patch.rise, 0.3, 20));
+  if (isNum(patch.overhang)) next.overhang = round3(clamp(patch.overhang, 0, 5));
+  if (targetLevel) next.levelId = targetLevel.id;
+  const diff = changedFields(roof, next);
+  if (diff.length === 0) {
+    ctx.skip("Update does not change the roof");
+    return;
+  }
+  ctx.model = {
+    ...ctx.model,
+    elements: ctx.model.elements.map((element) => (element.id === roof.id ? next : element)),
+  };
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "update",
+    summary: `Update ${ctx.markOf(roof.id)} (roof: ${diff.join(", ")})`,
+    elementIds: [roof.id],
+    levelId: next.levelId,
+  });
+  ctx.changed = true;
+}
+
+/** Patch a door or window, re-checking it still fits inside its host wall. */
+function updateOpening(opening: OpeningEl, patch: Record<string, unknown>, ctx: OpContext) {
+  const host = ctx.model.elements.find((element) => element.id === opening.hostId);
+  if (!host || !isWall(host)) {
+    ctx.skip("Host wall is missing");
+    return;
+  }
+  const next: OpeningEl = { ...opening };
+  if (isNum(patch.offset)) next.offset = round3(patch.offset);
+  if (isNum(patch.width)) next.width = round3(clamp(patch.width, 0.1, 10));
+  if (isNum(patch.height)) next.height = round3(clamp(patch.height, 0.2, 10));
+  if (isNum(patch.sill)) {
+    // Doors always sit on the floor; only windows have a sill height.
+    next.sill = opening.type === "door" ? 0 : round3(clamp(patch.sill, 0.05, 10));
+  }
+  const diff = changedFields(opening, next);
+  if (diff.length === 0) {
+    ctx.skip(`Update does not change the ${opening.type}`);
+    return;
+  }
+  const siblings = ctx.model.elements.filter(isOpening);
+  const issue = openingIssue(host, siblings, next);
+  if (issue) {
+    ctx.skip(issue);
+    return;
+  }
+  ctx.model = {
+    ...ctx.model,
+    elements: ctx.model.elements.map((element) => (element.id === opening.id ? { ...next } : element)),
+  };
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "update",
+    summary: `Update ${ctx.markOf(opening.id)} (${opening.type}: ${diff.join(", ")})`,
+    elementIds: [opening.id],
+    levelId: next.levelId,
+  });
+  ctx.changed = true;
+}
+
+
+/** `update_element`: resolve the target, check the patch fields, then delegate. */
+function applyUpdateElement(op: UpdateElementOp, ctx: OpContext) {
+  if (typeof op.target !== "string" || !op.target.trim()) {
+    ctx.skip("update_element needs a target (mark, id or key)");
+    return;
+  }
+  if (typeof op.patch !== "object" || op.patch === null || Array.isArray(op.patch)) {
+    ctx.skip("update_element needs a patch object");
+    return;
+  }
+  const element = ctx.resolveElement(op.target);
+  if (!element) {
+    ctx.skip(`Unknown element "${op.target}"`);
+    return;
+  }
+  const patch = op.patch;
+  const unsupported = Object.keys(patch).filter((field) => !UPDATE_FIELDS[element.type].includes(field));
+  if (unsupported.length) {
+    const hint =
+      isOpening(element) && (unsupported.includes("level") || unsupported.includes("levelId"))
+        ? " — openings follow their host wall's level"
+        : "";
+    ctx.skip(`Cannot update ${unsupported.join(", ")} on a ${element.type}${hint}`);
+    return;
+  }
+  const levelRef =
+    typeof patch.level === "string"
+      ? patch.level
+      : typeof patch.levelId === "string"
+        ? patch.levelId
+        : undefined;
+  let targetLevel: Level | null = null;
+  if (levelRef !== undefined) {
+    targetLevel = ctx.resolveLevel(levelRef);
+    if (!targetLevel) {
+      ctx.skip(`Unknown level "${levelRef}"`);
+      return;
+    }
+  }
+  if (isWall(element)) {
+    updateWall(element, patch, targetLevel, ctx);
+    return;
+  }
+  if (element.type === "column") {
+    updateColumn(element, patch, targetLevel, ctx);
+    return;
+  }
+  if (element.type === "slab") {
+    updateSlab(element, patch, targetLevel, ctx);
+    return;
+  }
+  if (element.type === "roof") {
+    updateRoof(element, patch, targetLevel, ctx);
+    return;
+  }
+  if (isOpening(element)) {
+    updateOpening(element, patch, ctx);
+    return;
+  }
+  ctx.skip("Unsupported element type");
+}
+
+
+/** `delete_elements`: remove every resolvable target, reporting missing ones. */
+function applyDeleteElements(op: DeleteElementsOp, ctx: OpContext) {
+  if (!Array.isArray(op.targets)) {
+    ctx.skip("delete_elements needs a list of targets");
+    return;
+  }
+  const beforeModel = ctx.model;
+  const marksBefore = ctx.marks();
+  const labels: string[] = [];
+  const missing: string[] = [];
+  const firstLevelId = { value: undefined as string | undefined };
+  let next: BimModel = beforeModel;
+  for (const target of op.targets) {
+    const element = ctx.resolveElement(target);
+    if (!element) {
+      missing.push(target);
+      continue;
+    }
+    const before = next.elements.length;
+    const levelId = element.levelId;
+    next = removeElement(next, element.id);
+    if (next.elements.length !== before) {
+      labels.push(marksBefore.get(element.id) ?? element.id);
+      if (!firstLevelId.value) firstLevelId.value = levelId;
+    }
+  }
+  if (labels.length === 0) {
+    ctx.skip(
+      missing.length
+        ? `No matching elements to delete (${missing.join(", ")})`
+        : "Nothing was deleted",
+    );
+    return;
+  }
+  ctx.model = next;
+  const kept = new Set(ctx.model.elements.map((element) => element.id));
+  const removedIds = beforeModel.elements.filter((element) => !kept.has(element.id)).map((element) => element.id);
+  const cascaded = removedIds.length - labels.length;
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "delete",
+    summary: `Delete ${labels.slice(0, 6).join(", ")}${labels.length > 6 ? ` and ${labels.length - 6} more` : ""}${cascaded > 0 ? ` (plus ${cascaded} hosted opening(s))` : ""}${missing.length ? ` — not found: ${missing.join(", ")}` : ""}`,
+    elementIds: removedIds,
+    levelId: firstLevelId.value,
+  });
+  ctx.changed = true;
+}
+
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
 /**
  * Apply operations in order against a copy of the model.
  * Never throws: invalid operations are reported in `skipped` with a reason.
@@ -409,768 +1273,80 @@ export function applyOps(
   ops: BimOp[],
   opts: ApplyOpsOptions = {},
 ): ApplyOpsResult {
-  let model: BimModel = {
-    levels: input.levels.map((l) => ({ ...l })),
-    elements: input.elements.map((e) => ({ ...e })),
-  };
-  const applied: AppliedOp[] = [];
-  const skipped: SkippedOp[] = [];
-  const elementRefs = new Map<string, string>();
-  const levelRefs = new Map<string, string>();
-  let changed = false;
-  let focusLevelId: string | null = null;
-  let selectId: string | null = null;
+  const context = createOpContext(input, opts);
 
-  const marks = () => computeMarks(model);
-  const markOf = (id: string) => marks().get(id) ?? id;
-
-  const record = (a: AppliedOp) => {
-    applied.push(a);
-    if (!focusLevelId && a.levelId) focusLevelId = a.levelId;
-    if (!selectId && a.kind === "add" && a.elementIds?.length) selectId = a.elementIds[0];
-  };
-
-  const resolveLevel = (ref?: string): Level | null => {
-    if (typeof ref !== "string" || !ref.trim()) {
-      const active = opts.activeLevelId
-        ? model.levels.find((l) => l.id === opts.activeLevelId)
-        : undefined;
-      return active ?? [...model.levels].sort((a, b) => a.elevation - b.elevation)[0] ?? null;
-    }
-    const k = ref.trim();
-    const keyed = levelRefs.get(k);
-    if (keyed) {
-      const l = model.levels.find((x) => x.id === keyed);
-      if (l) return l;
-    }
-    const byId = model.levels.find((l) => l.id === k);
-    if (byId) return byId;
-    const lower = k.toLowerCase();
-    const norm = (s: string) => s.trim().toLowerCase().replace(/^level\s*/, "");
-    return (
-      model.levels.find((l) => l.name.trim().toLowerCase() === lower) ??
-      model.levels.find((l) => norm(l.name) === norm(k)) ??
-      null
-    );
-  };
-
-  const resolveElement = (ref: string): BimElement | null => {
-    if (typeof ref !== "string") return null;
-    const k = ref.trim();
-    const keyed = elementRefs.get(k);
-    if (keyed) {
-      const hit = model.elements.find((e) => e.id === keyed);
-      if (hit) return hit;
-    }
-    const byId = model.elements.find((e) => e.id === k);
-    if (byId) return byId;
-    const upper = k.toUpperCase();
-    for (const [id, mark] of marks()) {
-      if (mark.toUpperCase() === upper) return model.elements.find((e) => e.id === id) ?? null;
-    }
-    return null;
-  };
-
-  for (let index = 0; index < ops.length; index++) {
-    const op = ops[index];
-    const skip = (reason: string) => skipped.push({ index, op: op.op, reason });
+  for (context.index = 0; context.index < ops.length; context.index++) {
+    const op = ops[context.index];
+    context.opName = op.op;
     switch (op.op) {
-      case "add_level": {
-        if (typeof op.name !== "string" || !op.name.trim()) {
-          skip("Level name is required");
-          break;
-        }
-        if (!isNum(op.elevation)) {
-          skip("Level elevation must be a number");
-          break;
-        }
-        const name = op.name.trim().slice(0, 80);
-        if (model.levels.some((l) => l.name.trim().toLowerCase() === name.toLowerCase())) {
-          skip(`A level named "${name}" already exists`);
-          break;
-        }
-        const id = uid("lvl-");
-        const level: Level = { id, name, elevation: round3(op.elevation) };
-        model = { ...model, levels: [...model.levels, level] };
-        if (op.key) levelRefs.set(op.key, id);
-        record({
-          index,
-          op: op.op,
-          kind: "add",
-          summary: `Add level "${name}" at ${fmt(level.elevation)} m`,
-          levelId: id,
-        });
-        changed = true;
+      case "add_level":
+        applyAddLevel(op, context);
         break;
-      }
-      case "update_level": {
-        const level = resolveLevel(op.level);
-        if (!level) {
-          skip(`Unknown level "${op.level}"`);
-          break;
-        }
-        const next: Level = { ...level };
-        if (op.name !== undefined) {
-          if (typeof op.name !== "string" || !op.name.trim()) {
-            skip("Level name must be a non-empty string");
-            break;
-          }
-          const name = op.name.trim().slice(0, 80);
-          const dup = model.levels.some(
-            (l) => l.id !== level.id && l.name.trim().toLowerCase() === name.toLowerCase(),
-          );
-          if (dup) {
-            skip(`Another level is already named "${name}"`);
-            break;
-          }
-          next.name = name;
-        }
-        if (op.elevation !== undefined) {
-          if (!isNum(op.elevation)) {
-            skip("Level elevation must be a number");
-            break;
-          }
-          next.elevation = round3(op.elevation);
-        }
-        const diff = changedFields(level, next);
-        if (diff.length === 0) {
-          skip("Level update does not change anything");
-          break;
-        }
-        model = {
-          ...model,
-          levels: model.levels.map((l) => (l.id === next.id ? next : l)),
-        };
-        record({
-          index,
-          op: op.op,
-          kind: "update",
-          summary: `Update level "${next.name}" (${diff.join(", ")})`,
-          levelId: next.id,
-        });
-        changed = true;
+      case "update_level":
+        applyUpdateLevel(op, context);
         break;
-      }
-      case "delete_level": {
-        const level = resolveLevel(op.level);
-        if (!level) {
-          skip(`Unknown level "${op.level}"`);
-          break;
-        }
-        if (model.levels.length <= 1) {
-          skip("Cannot delete the only level");
-          break;
-        }
-        const count = model.elements.filter((e) => e.levelId === level.id).length;
-        model = {
-          levels: model.levels.filter((l) => l.id !== level.id),
-          elements: model.elements.filter((e) => e.levelId !== level.id),
-        };
-        record({
-          index,
-          op: op.op,
-          kind: "delete",
-          summary: `Delete level "${level.name}"${count ? ` and its ${count} element(s)` : ""}`,
-          levelId: level.id,
-        });
-        changed = true;
+      case "delete_level":
+        applyDeleteLevel(op, context);
         break;
-      }
-      case "add_wall": {
-        const level = resolveLevel(op.level);
-        if (!level) {
-          skip(`Unknown level "${op.level ?? "active"}"`);
-          break;
-        }
-        const type = resolveWallType(op.wallType);
-        if (!type) {
-          skip(`Unknown wall type "${op.wallType}"`);
-          break;
-        }
-        if (!isVec(op.start) || !isVec(op.end)) {
-          skip("Wall start and end must be [x, z] number pairs");
-          break;
-        }
-        const start = normVec(op.start);
-        const end = normVec(op.end);
-        if (dist(start, end) < 0.1) {
-          skip("Wall is too short (minimum 0.1 m)");
-          break;
-        }
-        const id = uid("w-");
-        const height = round3(clamp(numOr(op.height, OP_DEFAULTS.wallHeight), 0.3, 50));
-        const el: WallEl = { id, type: "wall", levelId: level.id, typeId: type.id, start, end, height };
-        model = { ...model, elements: [...model.elements, el] };
-        if (op.key) elementRefs.set(op.key, id);
-        record({
-          index,
-          op: op.op,
-          kind: "add",
-          summary: `Add wall ${markOf(id)} (${type.name}, ${fmt(height)} m high) on ${level.name}`,
-          elementIds: [id],
-          levelId: level.id,
-        });
-        changed = true;
+      case "add_wall":
+        applyAddWall(op, context);
         break;
-      }
-      case "add_column": {
-        const level = resolveLevel(op.level);
-        if (!level) {
-          skip(`Unknown level "${op.level ?? "active"}"`);
-          break;
-        }
-        if (!isVec(op.position)) {
-          skip("Column position must be [x, z] with two numbers");
-          break;
-        }
-        const id = uid("c-");
-        const el: ColumnEl = {
-          id,
-          type: "column",
-          levelId: level.id,
-          position: normVec(op.position),
-          width: round3(clamp(numOr(op.width, OP_DEFAULTS.column.width), 0.05, 5)),
-          depth: round3(clamp(numOr(op.depth, OP_DEFAULTS.column.depth), 0.05, 5)),
-          height: round3(clamp(numOr(op.height, OP_DEFAULTS.column.height), 0.3, 50)),
-        };
-        model = { ...model, elements: [...model.elements, el] };
-        if (op.key) elementRefs.set(op.key, id);
-        record({
-          index,
-          op: op.op,
-          kind: "add",
-          summary: `Add column ${markOf(id)} (${fmt(el.width)} × ${fmt(el.depth)} × ${fmt(el.height)} m) on ${level.name}`,
-          elementIds: [id],
-          levelId: level.id,
-        });
-        changed = true;
+      case "add_column":
+        applyAddColumn(op, context);
         break;
-      }
-      case "add_slab": {
-        const level = resolveLevel(op.level);
-        if (!level) {
-          skip(`Unknown level "${op.level ?? "active"}"`);
-          break;
-        }
-        if (!Array.isArray(op.points) || !op.points.every(isVec)) {
-          skip("Slab points must be [x, z] number pairs");
-          break;
-        }
-        const points = cleanPoints(op.points);
-        if (points.length < 3 || polygonArea(points) < 0.01) {
-          skip("Slab needs a non-degenerate footprint (3+ distinct corner points)");
-          break;
-        }
-        const id = uid("s-");
-        const el: SlabEl = {
-          id,
-          type: "slab",
-          levelId: level.id,
-          points,
-          thickness: round3(clamp(numOr(op.thickness, OP_DEFAULTS.slabThickness), 0.05, 2)),
-        };
-        model = { ...model, elements: [...model.elements, el] };
-        if (op.key) elementRefs.set(op.key, id);
-        record({
-          index,
-          op: op.op,
-          kind: "add",
-          summary: `Add slab ${markOf(id)} (${fmt(polygonArea(points))} m², ${fmt(el.thickness)} m thick) on ${level.name}`,
-          elementIds: [id],
-          levelId: level.id,
-        });
-        changed = true;
+      case "add_slab":
+        applyAddSlab(op, context);
         break;
-      }
-      case "add_roof": {
-        const level = resolveLevel(op.level);
-        if (!level) {
-          skip(`Unknown level "${op.level ?? "active"}"`);
-          break;
-        }
-        if (!Array.isArray(op.points) || !op.points.every(isVec)) {
-          skip("Roof points must be [x, z] number pairs");
-          break;
-        }
-        const points = cleanPoints(op.points);
-        if (points.length < 3 || polygonArea(points) < 0.01) {
-          skip("Roof needs a non-degenerate footprint (3+ distinct corner points)");
-          break;
-        }
-        const id = uid("r-");
-        const el: RoofEl = {
-          id,
-          type: "roof",
-          levelId: level.id,
-          points,
-          rise: round3(clamp(numOr(op.rise, OP_DEFAULTS.roofRise), 0.3, 20)),
-          overhang: round3(clamp(numOr(op.overhang, OP_DEFAULTS.roofOverhang), 0, 5)),
-        };
-        model = { ...model, elements: [...model.elements, el] };
-        if (op.key) elementRefs.set(op.key, id);
-        record({
-          index,
-          op: op.op,
-          kind: "add",
-          summary: `Add roof ${markOf(id)} (${fmt(polygonArea(points))} m² footprint, rise ${fmt(el.rise)} m) on ${level.name}`,
-          elementIds: [id],
-          levelId: level.id,
-        });
-        changed = true;
+      case "add_roof":
+        applyAddRoof(op, context);
         break;
-      }
-      case "add_opening": {
-        if (op.kind !== "door" && op.kind !== "window") {
-          skip("Opening kind must be 'door' or 'window'");
-          break;
-        }
-        if (typeof op.host !== "string" || !op.host.trim()) {
-          skip("Opening needs a host wall");
-          break;
-        }
-        const host = resolveElement(op.host);
-        if (!host) {
-          skip(`Unknown host wall "${op.host}"`);
-          break;
-        }
-        if (!isWall(host)) {
-          skip(`"${op.host}" is not a wall — doors and windows can only be hosted on walls`);
-          break;
-        }
-        const preset = op.preset
-          ? OPENING_PRESETS[op.kind].find((p) => p.id === op.preset)
-          : undefined;
-        if (op.preset && !preset) {
-          skip(`Unknown ${op.kind} preset "${op.preset}"`);
-          break;
-        }
-        const fallback = op.kind === "door" ? OPENING_PRESETS.door[0] : OPENING_PRESETS.window[0];
-        const width = round3(clamp(numOr(op.width, preset?.width ?? fallback.width), 0.1, 10));
-        const height = round3(clamp(numOr(op.height, preset?.height ?? fallback.height), 0.2, 10));
-        const sill =
-          op.kind === "door"
-            ? 0
-            : round3(clamp(numOr(op.sill, preset?.sill ?? fallback.sill), 0.05, 10));
-        const { len } = wallVector(host);
-        const offset = isNum(op.offset) ? round3(op.offset) : round3(len / 2);
-        const id = uid("o-");
-        const candidate: OpeningEl = {
-          id,
-          type: op.kind,
-          levelId: host.levelId,
-          hostId: host.id,
-          offset,
-          width,
-          height,
-          sill,
-        };
-        const siblings = model.elements.filter(isOpening);
-        const issue = openingIssue(host, siblings, candidate);
-        if (issue) {
-          skip(
-            `${issue} (wall is ${fmt(len)} m long; opening is ${fmt(width)} m wide at offset ${fmt(offset)} m)`,
-          );
-          break;
-        }
-        model = { ...model, elements: [...model.elements, candidate] };
-        if (op.key) elementRefs.set(op.key, id);
-        record({
-          index,
-          op: op.op,
-          kind: "add",
-          summary: `Add ${op.kind} ${markOf(id)} (${fmt(width)} × ${fmt(height)} m) to wall ${markOf(host.id)}`,
-          elementIds: [id],
-          levelId: host.levelId,
-        });
-        changed = true;
+      case "add_opening":
+        applyAddOpening(op, context);
         break;
-      }
-      case "add_room": {
-        const level = resolveLevel(op.level);
-        if (!level) {
-          skip(`Unknown level "${op.level ?? "active"}"`);
-          break;
-        }
-        const type = resolveWallType(op.wallType);
-        if (!type) {
-          skip(`Unknown wall type "${op.wallType}"`);
-          break;
-        }
-        if (![op.x0, op.z0, op.x1, op.z1].every(isNum)) {
-          skip("Room coordinates x0, z0, x1, z1 must be numbers");
-          break;
-        }
-        const x0 = Math.min(op.x0, op.x1);
-        const x1 = Math.max(op.x0, op.x1);
-        const z0 = Math.min(op.z0, op.z1);
-        const z1 = Math.max(op.z0, op.z1);
-        const w = round3(x1 - x0);
-        const d = round3(z1 - z0);
-        if (w < 0.5 || d < 0.5) {
-          skip("Room must be at least 0.5 × 0.5 m");
-          break;
-        }
-        const height = round3(clamp(numOr(op.height, OP_DEFAULTS.roomHeight), 0.3, 50));
-        const corners: { suffix: string; start: Vec2; end: Vec2 }[] = [
-          { suffix: "s", start: [x0, z0], end: [x1, z0] },
-          { suffix: "e", start: [x1, z0], end: [x1, z1] },
-          { suffix: "n", start: [x1, z1], end: [x0, z1] },
-          { suffix: "w", start: [x0, z1], end: [x0, z0] },
-        ];
-        const wallIds: string[] = [];
-        for (const c of corners) {
-          const id = uid("w-");
-          const wall: WallEl = {
-            id,
-            type: "wall",
-            levelId: level.id,
-            typeId: type.id,
-            start: c.start,
-            end: c.end,
-            height,
-          };
-          model = { ...model, elements: [...model.elements, wall] };
-          if (op.key) elementRefs.set(`${op.key}:${c.suffix}`, id);
-          wallIds.push(id);
-        }
-        let slabId: string | null = null;
-        if (op.slab !== false) {
-          const pad = numOr(op.pad, OP_DEFAULTS.roomSlabPad);
-          slabId = uid("s-");
-          const slab: SlabEl = {
-            id: slabId,
-            type: "slab",
-            levelId: level.id,
-            points: [
-              [x0 - pad, z0 - pad],
-              [x1 + pad, z0 - pad],
-              [x1 + pad, z1 + pad],
-              [x0 + pad, z1 + pad],
-            ],
-            thickness: OP_DEFAULTS.slabThickness,
-          };
-          model = { ...model, elements: [...model.elements, slab] };
-          if (op.key) elementRefs.set(`${op.key}:slab`, slabId);
-        }
-        let roofId: string | null = null;
-        if (op.roof) {
-          const pad = numOr(op.pad, OP_DEFAULTS.roomSlabPad);
-          roofId = uid("r-");
-          const roof: RoofEl = {
-            id: roofId,
-            type: "roof",
-            levelId: level.id,
-            points: [
-              [x0 - pad, z0 - pad],
-              [x1 + pad, z0 - pad],
-              [x1 + pad, z1 + pad],
-              [x0 + pad, z1 + pad],
-            ],
-            rise: OP_DEFAULTS.roofRise,
-            overhang: OP_DEFAULTS.roofOverhang,
-          };
-          model = { ...model, elements: [...model.elements, roof] };
-          if (op.key) elementRefs.set(`${op.key}:roof`, roofId);
-        }
-        if (op.key) elementRefs.set(op.key, wallIds[0]);
-        const extra = [op.slab !== false ? "slab" : "", op.roof ? "roof" : ""].filter(Boolean);
-        record({
-          index,
-          op: op.op,
-          kind: "add",
-          summary: `Add room ${fmt(w)} × ${fmt(d)} m on ${level.name} (4 ${type.name.toLowerCase()} walls${extra.length ? `, ${extra.join(", ")}` : ""})`,
-          elementIds: [...wallIds, ...(slabId ? [slabId] : []), ...(roofId ? [roofId] : [])],
-          levelId: level.id,
-        });
-        changed = true;
+      case "add_room":
+        applyAddRoom(op, context);
         break;
-      }
-      case "update_element": {
-        if (typeof op.target !== "string" || !op.target.trim()) {
-          skip("update_element needs a target (mark, id or key)");
-          break;
-        }
-        if (typeof op.patch !== "object" || op.patch === null || Array.isArray(op.patch)) {
-          skip("update_element needs a patch object");
-          break;
-        }
-        const el = resolveElement(op.target);
-        if (!el) {
-          skip(`Unknown element "${op.target}"`);
-          break;
-        }
-        const patch = op.patch;
-        const unsupported = Object.keys(patch).filter((k) => !UPDATE_FIELDS[el.type].includes(k));
-        if (unsupported.length) {
-          const hint =
-            isOpening(el) && (unsupported.includes("level") || unsupported.includes("levelId"))
-              ? " — openings follow their host wall's level"
-              : "";
-          skip(`Cannot update ${unsupported.join(", ")} on a ${el.type}${hint}`);
-          break;
-        }
-        const levelRef =
-          typeof patch.level === "string"
-            ? patch.level
-            : typeof patch.levelId === "string"
-              ? patch.levelId
-              : undefined;
-        let targetLevel: Level | null = null;
-        if (levelRef !== undefined) {
-          targetLevel = resolveLevel(levelRef);
-          if (!targetLevel) {
-            skip(`Unknown level "${levelRef}"`);
-            break;
-          }
-        }
-        if (isWall(el)) {
-          const next: WallEl = { ...el };
-          if (isNum(patch.height)) next.height = round3(clamp(patch.height, 0.3, 50));
-          if (isVec(patch.start)) next.start = normVec(patch.start);
-          if (isVec(patch.end)) next.end = normVec(patch.end);
-          const typeRef =
-            typeof patch.wallType === "string"
-              ? patch.wallType
-              : typeof patch.typeId === "string"
-                ? patch.typeId
-                : undefined;
-          if (typeRef !== undefined) {
-            const t = resolveWallType(typeRef);
-            if (!t) {
-              skip(`Unknown wall type "${typeRef}"`);
-              break;
-            }
-            next.typeId = t.id;
-          }
-          if (targetLevel) next.levelId = targetLevel.id;
-          if (dist(next.start, next.end) < 0.1) {
-            skip("Wall would become too short (minimum 0.1 m)");
-            break;
-          }
-          const diff = changedFields(el, next);
-          if (diff.length === 0) {
-            skip("Update does not change the wall");
-            break;
-          }
-          model = {
-            ...model,
-            elements: model.elements.map((e) => {
-              if (e.id === el.id) return next;
-              if (targetLevel && (isOpening(e) || isDevice(e)) && e.hostId === el.id) {
-                return { ...e, levelId: targetLevel.id };
-              }
-              return e;
-            }),
-          };
-          record({
-            index,
-            op: op.op,
-            kind: "update",
-            summary: `Update ${markOf(el.id)} (wall: ${diff.join(", ")})`,
-            elementIds: [el.id],
-            levelId: next.levelId,
-          });
-          changed = true;
-          break;
-        }
-        if (el.type === "column") {
-          const next: ColumnEl = { ...el };
-          if (isVec(patch.position)) next.position = normVec(patch.position);
-          if (isNum(patch.width)) next.width = round3(clamp(patch.width, 0.05, 5));
-          if (isNum(patch.depth)) next.depth = round3(clamp(patch.depth, 0.05, 5));
-          if (isNum(patch.height)) next.height = round3(clamp(patch.height, 0.3, 50));
-          if (targetLevel) next.levelId = targetLevel.id;
-          const diff = changedFields(el, next);
-          if (diff.length === 0) {
-            skip("Update does not change the column");
-            break;
-          }
-          model = {
-            ...model,
-            elements: model.elements.map((e) => (e.id === el.id ? next : e)),
-          };
-          record({
-            index,
-            op: op.op,
-            kind: "update",
-            summary: `Update ${markOf(el.id)} (column: ${diff.join(", ")})`,
-            elementIds: [el.id],
-            levelId: next.levelId,
-          });
-          changed = true;
-          break;
-        }
-        if (el.type === "slab") {
-          const next: SlabEl = { ...el };
-          if (Array.isArray(patch.points) && patch.points.every(isVec)) {
-            const pts = cleanPoints(patch.points as Vec2[]);
-            if (pts.length < 3 || polygonArea(pts) < 0.01) {
-              skip("Slab footprint would become invalid (3+ distinct corners needed)");
-              break;
-            }
-            next.points = pts;
-          }
-          if (isNum(patch.thickness)) next.thickness = round3(clamp(patch.thickness, 0.05, 2));
-          if (targetLevel) next.levelId = targetLevel.id;
-          const diff = changedFields(el, next);
-          if (diff.length === 0) {
-            skip("Update does not change the slab");
-            break;
-          }
-          model = {
-            ...model,
-            elements: model.elements.map((e) => (e.id === el.id ? next : e)),
-          };
-          record({
-            index,
-            op: op.op,
-            kind: "update",
-            summary: `Update ${markOf(el.id)} (slab: ${diff.join(", ")})`,
-            elementIds: [el.id],
-            levelId: next.levelId,
-          });
-          changed = true;
-          break;
-        }
-        if (el.type === "roof") {
-          const next: RoofEl = { ...el };
-          if (Array.isArray(patch.points) && patch.points.every(isVec)) {
-            const pts = cleanPoints(patch.points as Vec2[]);
-            if (pts.length < 3 || polygonArea(pts) < 0.01) {
-              skip("Roof footprint would become invalid (3+ distinct corners needed)");
-              break;
-            }
-            next.points = pts;
-          }
-          if (isNum(patch.rise)) next.rise = round3(clamp(patch.rise, 0.3, 20));
-          if (isNum(patch.overhang)) next.overhang = round3(clamp(patch.overhang, 0, 5));
-          if (targetLevel) next.levelId = targetLevel.id;
-          const diff = changedFields(el, next);
-          if (diff.length === 0) {
-            skip("Update does not change the roof");
-            break;
-          }
-          model = {
-            ...model,
-            elements: model.elements.map((e) => (e.id === el.id ? next : e)),
-          };
-          record({
-            index,
-            op: op.op,
-            kind: "update",
-            summary: `Update ${markOf(el.id)} (roof: ${diff.join(", ")})`,
-            elementIds: [el.id],
-            levelId: next.levelId,
-          });
-          changed = true;
-          break;
-        }
-        if (isOpening(el)) {
-          const host = model.elements.find((e) => e.id === el.hostId);
-          if (!host || !isWall(host)) {
-            skip("Host wall is missing");
-            break;
-          }
-          const next: OpeningEl = { ...el };
-          if (isNum(patch.offset)) next.offset = round3(patch.offset);
-          if (isNum(patch.width)) next.width = round3(clamp(patch.width, 0.1, 10));
-          if (isNum(patch.height)) next.height = round3(clamp(patch.height, 0.2, 10));
-          if (isNum(patch.sill)) {
-            next.sill = el.type === "door" ? 0 : round3(clamp(patch.sill, 0.05, 10));
-          }
-          const diff = changedFields(el, next);
-          if (diff.length === 0) {
-            skip(`Update does not change the ${el.type}`);
-            break;
-          }
-          const siblings = model.elements.filter(isOpening);
-          const issue = openingIssue(host, siblings, next);
-          if (issue) {
-            skip(issue);
-            break;
-          }
-          model = {
-            ...model,
-            elements: model.elements.map((e) => (e.id === el.id ? { ...next } : e)),
-          };
-          record({
-            index,
-            op: op.op,
-            kind: "update",
-            summary: `Update ${markOf(el.id)} (${el.type}: ${diff.join(", ")})`,
-            elementIds: [el.id],
-            levelId: next.levelId,
-          });
-          changed = true;
-          break;
-        }
-        skip("Unsupported element type");
+      case "update_element":
+        applyUpdateElement(op, context);
         break;
-      }
-      case "delete_elements": {
-        if (!Array.isArray(op.targets)) {
-          skip("delete_elements needs a list of targets");
-          break;
-        }
-        const beforeModel = model;
-        const marksBefore = marks();
-        const labels: string[] = [];
-        const missing: string[] = [];
-        const firstLevelId = { value: undefined as string | undefined };
-        let next: BimModel = beforeModel;
-        for (const target of op.targets) {
-          const el = resolveElement(target);
-          if (!el) {
-            missing.push(target);
-            continue;
-          }
-          const before = next.elements.length;
-          const levelId = el.levelId;
-          next = removeElement(next, el.id);
-          if (next.elements.length !== before) {
-            labels.push(marksBefore.get(el.id) ?? el.id);
-            if (!firstLevelId.value) firstLevelId.value = levelId;
-          }
-        }
-        if (labels.length === 0) {
-          skip(
-            missing.length
-              ? `No matching elements to delete (${missing.join(", ")})`
-              : "Nothing was deleted",
-          );
-          break;
-        }
-        model = next;
-        const kept = new Set(model.elements.map((e) => e.id));
-        const removedIds = beforeModel.elements.filter((e) => !kept.has(e.id)).map((e) => e.id);
-        const cascaded = removedIds.length - labels.length;
-        record({
-          index,
-          op: op.op,
-          kind: "delete",
-          summary: `Delete ${labels.slice(0, 6).join(", ")}${labels.length > 6 ? ` and ${labels.length - 6} more` : ""}${cascaded > 0 ? ` (plus ${cascaded} hosted opening(s))` : ""}${missing.length ? ` — not found: ${missing.join(", ")}` : ""}`,
-          elementIds: removedIds,
-          levelId: firstLevelId.value,
-        });
-        changed = true;
+      case "delete_elements":
+        applyDeleteElements(op, context);
         break;
-      }
       default:
-        skip("Unsupported operation");
+        context.skip("Unsupported operation");
     }
   }
 
-  if (!changed) {
-    return { model: input, applied, skipped, focusLevelId: null, selectId: null };
+  if (!context.changed) {
+    return {
+      model: input,
+      applied: context.applied,
+      skipped: context.skipped,
+      focusLevelId: null,
+      selectId: null,
+    };
   }
 
+  // Selection falls back to the first added element; the focus level follows
+  // the selected element, or the first touched level when nothing is selected.
+  let selectId = context.selectId;
   if (!selectId) {
-    const withIds = applied.find((a) => a.elementIds && a.elementIds.length > 0);
+    const withIds = context.applied.find((entry) => entry.elementIds && entry.elementIds.length > 0);
     if (withIds?.elementIds) selectId = withIds.elementIds[0];
   }
-  const selected = selectId ? model.elements.find((e) => e.id === selectId) : undefined;
+  let focusLevelId = context.focusLevelId;
+  const selected = selectId
+    ? context.model.elements.find((element) => element.id === selectId)
+    : undefined;
   if (selected) focusLevelId = selected.levelId;
-  if (!focusLevelId) focusLevelId = applied.find((a) => a.levelId)?.levelId ?? null;
+  if (!focusLevelId) focusLevelId = context.applied.find((entry) => entry.levelId)?.levelId ?? null;
 
-  return { model, applied, skipped, focusLevelId, selectId };
+  return {
+    model: context.model,
+    applied: context.applied,
+    skipped: context.skipped,
+    focusLevelId,
+    selectId,
+  };
 }
+
