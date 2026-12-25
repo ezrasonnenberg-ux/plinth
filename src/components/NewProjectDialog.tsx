@@ -39,6 +39,7 @@ interface Props {
 export default function NewProjectDialog({ region, busy, error, onCreate, onClose }: Props) {
   const [name, setName] = useState("");
   const [brief, setBrief] = useState<ProjectBrief>(DEFAULT_BRIEF);
+  const [areaUnit, setAreaUnit] = useState<"m2" | "ft2">("m2");
   const terms = briefTerms(brief.buildingUse);
 
   // Esc closes the dialog, unless a create is already on its way.
@@ -200,14 +201,41 @@ export default function NewProjectDialog({ region, busy, error, onCreate, onClos
               min={BRIEF_RANGE.bathrooms.min}
               onChange={(v) => setBrief((b) => ({ ...b, bathrooms: Math.round(v) }))}
             />
-            <NumberField
-              label="Total floor area"
-              value={brief.areaSqFt}
-              unit="ft²"
-              step={50}
-              min={BRIEF_RANGE.areaSqFt.min}
-              onChange={(v) => setBrief((b) => ({ ...b, areaSqFt: v }))}
-            />
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] font-medium text-slate-500">Area units</span>
+              <Segmented
+                value={areaUnit}
+                onChange={setAreaUnit}
+                options={[
+                  { value: "m2", label: "m²", title: "Metric (matches the editor & drawings)" },
+                  { value: "ft2", label: "ft²", title: "Imperial square feet" },
+                ]}
+              />
+            </div>
+            {areaUnit === "m2" ? (
+              <NumberField
+                label="Total floor area"
+                value={Math.round(briefAreaM2(brief.areaSqFt))}
+                unit="m²"
+                step={5}
+                min={Math.round(briefAreaM2(BRIEF_RANGE.areaSqFt.min))}
+                onChange={(v) =>
+                  setBrief((b) => ({
+                    ...b,
+                    areaSqFt: Math.max(BRIEF_RANGE.areaSqFt.min, Math.round(v / 0.09290304)),
+                  }))
+                }
+              />
+            ) : (
+              <NumberField
+                label="Total floor area"
+                value={brief.areaSqFt}
+                unit="ft²"
+                step={50}
+                min={BRIEF_RANGE.areaSqFt.min}
+                onChange={(v) => setBrief((b) => ({ ...b, areaSqFt: v }))}
+              />
+            )}
           </div>
 
           <div className="rounded-xl bg-blue-50 px-3 py-2.5">

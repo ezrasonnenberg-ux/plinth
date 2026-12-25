@@ -81,7 +81,7 @@ import { uid } from "./id";
  */
 
 export interface EngineCallbacks {
-  onSelect: (id: string | null) => void;
+  onSelect: (id: string | null, additive?: boolean) => void;
   onAddWall: (start: Vec2, end: Vec2) => void;
   onAddColumn: (pos: Vec2) => void;
   /** Item tool: beams and arches sweep between two plan points … */
@@ -93,10 +93,18 @@ export interface EngineCallbacks {
   onAddRun: (points: Vec2[]) => void;
   /** Wall-hosted devices pass their host + offset; free-standing ones pass null. */
   onAddDevice: (position: Vec2, host: { hostId: string; offset: number } | null) => void;
+  /** Direct manipulation: drag a wall endpoint (joined corners follow). */
+  onMoveWallPoint?: (id: string, which: "start" | "end", pt: Vec2) => void;
+  /** Direct manipulation: drag a column, component, or free-standing device. */
+  onMoveElement?: (id: string, pt: Vec2) => void;
+  /** Direct manipulation: slide a door or window along its host wall. */
+  onMoveOpening?: (id: string, offset: number) => void;
   /** Right-click on the model: the picked element id (or null) and the client position. */
   onContextMenu?: (id: string | null, x: number, y: number) => void;
   /** Face-aligned section cut: the section tool reports the face it was placed on. */
   onAddSection?: (cut: SectionCut) => void;
+  /** Floating cursor dimension badge while drawing (screen coordinates relative to viewport). */
+  onCursorReadout?: (readout: { text: string; x: number; y: number } | null) => void;
   onStatus: (text: string) => void;
 }
 
@@ -104,6 +112,8 @@ export interface EngineState {
   model: BimModel;
   activeLevelId: string;
   selectedId: string | null;
+  /** Optional multi-selection (Shift+click). Primary element remains `selectedId`. */
+  selectedIds?: string[];
   tool: ToolId;
   options: ToolOptions;
   viewMode: ViewMode;
@@ -255,6 +265,19 @@ export class BimEngine {
   private itemGhostKey = "";
   private measureLine: THREE.Line;
   private measureDots: THREE.Points;
+  private roomHighlight = new THREE.Group();
+  private roomHighlightKey = "";
+  /** Interactive drag handles for the selected element in Select mode. */
+  private handlesGroup = new THREE.Group();
+  private handleMeshes: THREE.Mesh[] = [];
+  private activeDrag:
+    | { kind: "wall-end"; id: string; which: "start" | "end"; elevation: number }
+    | { kind: "element"; id: string; elevation: number }
+    | { kind: "opening"; id: string; hostId: string; width: number; elevation: number }
+    | null = null;
+  private typedLength = "";
+  private lastDrawDir: Vec2 | null = null;
+  private pointerClient: { x: number; y: number } | null = null;
 
   private entries = new Map<string, Entry>();
   private registry = new Map<string, THREE.Object3D>();
@@ -500,6 +523,8 @@ export class BimEngine {
       this.itemDrop,
       this.measureLine,
       this.measureDots,
+      this.roomHighlight,
+      this.handlesGroup,
     ]) {
       o.visible = false;
       o.raycast = () => {};
@@ -572,6 +597,8 @@ export class BimEngine {
 
     this.syncSections();
     this.applyVisuals(atmosphereChanged);
+    this.syncRoomHighlight();
+    this.syncHandles();
     this.syncLabels();
 
     if (state.restoreView && state.restoreView.nonce !== this.restoredNonce) {
@@ -648,6 +675,28 @@ export class BimEngine {
     this.flyTo(goal, animate);
   }
 
+  /** Jump/fly the 3D camera to a standard architectural orientation around the model. */
+  setCameraPreset(preset: "iso" | "top" | "front" | "back" | "left" | "right") {
+    const center = this.bounds.getCenter(new THREE.Vector3());
+    const size = this.bounds.getSize(new THREE.Vector3());
+    const radius = Math.max(size.length() / 2, 4);
+    const dist = (radius / Math.sin(THREE.MathUtils.degToRad(this.persp.fov) / 2)) * 0.9;
+    const dirs: Record<typeof preset, THREE.Vector3> = {
+      iso: new THREE.Vector3(0.75, 0.6, 1).normalize(),
+      top: new THREE.Vector3(0, 1, 0.01).normalize(),
+      front: new THREE.Vector3(0, 0.08, 1).normalize(),
+      back: new THREE.Vector3(0, 0.08, -1).normalize(),
+      left: new THREE.Vector3(-1, 0.08, 0).normalize(),
+      right: new THREE.Vector3(1, 0.08, 0).normalize(),
+    };
+    if (this.viewMode !== "3d") this.applyViewMode("3d");
+    this.flyTo({
+      position: center.clone().addScaledVector(dirs[preset], dist),
+      target: center,
+      zoom: this.ortho.zoom,
+    });
+  }
+
   /** Snapshot of the current camera – stored in saved viewpoints. */
   cameraView(): CameraView {
     const position = this.camera.position;
@@ -681,10 +730,188 @@ export class BimEngine {
     this.itemGhostKey = "";
     this.openingTarget = null;
     this.deviceTarget = null;
+    this.typedLength = "";
+    this.lastDrawDir = null;
     this.hideGhosts();
     this.measureLine.visible = false;
     this.measureDots.visible = false;
+    this.cb.onCursorReadout?.(null);
     this.requestRender();
+  }
+
+  /**
+   * Typed numeric length entry mid-stroke (walls, beams, runs).
+   * Returns `true` when the key was consumed so callers suppress normal shortcuts.
+   */
+  handleLengthKey(key: string): boolean {
+    const { tool } = this.state;
+    const isBeam = tool === "item" && itemTypeById(this.state.options.itemTypeId).category === "beam";
+    const active =
+      (tool === "wall" && this.drawStart !== null) ||
+      (isBeam && this.drawStart !== null) ||
+      (tool === "run" && this.runPoints.length > 0);
+    if (!active) {
+      if (this.typedLength) {
+        this.typedLength = "";
+        this.updateTool();
+      }
+      return false;
+    }
+
+    if (/^[0-9]$/.test(key)) {
+      if (this.typedLength.length < 8) {
+        this.typedLength += key;
+        this.updateTool();
+      }
+      return true;
+    }
+    if (key === "." && !this.typedLength.includes(".")) {
+      this.typedLength = this.typedLength ? `${this.typedLength}.` : "0.";
+      this.updateTool();
+      return true;
+    }
+    if (key === "Backspace" && this.typedLength.length > 0) {
+      this.typedLength = this.typedLength.slice(0, -1);
+      this.updateTool();
+      return true;
+    }
+    if (key === "Escape" && this.typedLength.length > 0) {
+      this.typedLength = "";
+      this.updateTool();
+      return true;
+    }
+    if (key === "Enter" && this.typedLength.length > 0) {
+      const len = Number(this.typedLength);
+      if (Number.isFinite(len) && len >= 0.05) {
+        const anchor =
+          tool === "run" ? this.runPoints[this.runPoints.length - 1] : this.drawStart!;
+        const dir = this.lastDrawDir ?? [1, 0];
+        const target: Vec2 = [
+          Number((anchor[0] + dir[0] * len).toFixed(4)),
+          Number((anchor[1] + dir[1] * len).toFixed(4)),
+        ];
+        this.typedLength = "";
+        if (tool === "wall") {
+          this.cb.onAddWall(anchor, target);
+          this.chainCount += 1;
+          this.drawStart = target;
+        } else if (isBeam) {
+          this.cb.onAddMember(anchor, target);
+          this.cancelDrawing();
+        } else if (tool === "run") {
+          this.runPoints.push(target);
+        }
+        this.updateTool();
+        return true;
+      }
+      this.typedLength = "";
+      this.updateTool();
+      return true;
+    }
+    return false;
+  }
+
+  /** Project a cursor point to the typed numeric length along the current stroke direction. */
+  private applyTypedLength(anchor: Vec2, point: Vec2): Vec2 {
+    const dx = point[0] - anchor[0];
+    const dz = point[1] - anchor[1];
+    const len = Math.hypot(dx, dz);
+    if (len > 0.02) {
+      this.lastDrawDir = [dx / len, dz / len];
+    }
+    const typed = this.typedLength ? Number(this.typedLength) : NaN;
+    if (Number.isFinite(typed) && typed >= 0.05) {
+      const dir = this.lastDrawDir ?? [1, 0];
+      return [anchor[0] + dir[0] * typed, anchor[1] + dir[1] * typed];
+    }
+    return point;
+  }
+
+  /** True when the user is currently typing a segment length or dragging a handle. */
+  isTypingLength(): boolean {
+    return this.typedLength.length > 0;
+  }
+
+  /**
+   * Build/position draggable handles for the selected element in Select mode.
+   * Disabled during multi-select so dragging stays unambiguous.
+   */
+  private syncHandles() {
+    for (const m of this.handleMeshes) {
+      this.handlesGroup.remove(m);
+      m.geometry.dispose();
+      (m.material as THREE.Material).dispose();
+    }
+    this.handleMeshes = [];
+
+    const { model, selectedId, selectedIds, tool } = this.state;
+    if (tool !== "select" || !selectedId || (selectedIds && selectedIds.length > 1)) {
+      this.handlesGroup.visible = false;
+      return;
+    }
+    const el = model.elements.find((e) => e.id === selectedId);
+    if (!el) {
+      this.handlesGroup.visible = false;
+      return;
+    }
+    const level = model.levels.find((l) => l.id === el.levelId);
+    if (!level) {
+      this.handlesGroup.visible = false;
+      return;
+    }
+
+    const addHandle = (x: number, y: number, z: number, color: number, data: Record<string, unknown>) => {
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.16, 16, 12),
+        new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.92 }),
+      );
+      mesh.position.set(x, y, z);
+      mesh.renderOrder = 30;
+      mesh.userData = { handle: true, ...data };
+      this.handlesGroup.add(mesh);
+      this.handleMeshes.push(mesh);
+    };
+
+    if (isWall(el)) {
+      const y = level.elevation + el.height + 0.14;
+      addHandle(el.start[0], y, el.start[1], 0x2563eb, { kind: "wall-end", id: el.id, which: "start", elevation: level.elevation });
+      addHandle(el.end[0], y, el.end[1], 0x2563eb, { kind: "wall-end", id: el.id, which: "end", elevation: level.elevation });
+    } else if (isColumn(el)) {
+      addHandle(el.position[0], level.elevation + el.height + 0.14, el.position[1], 0x16a34a, { kind: "element", id: el.id, elevation: level.elevation });
+    } else if (isComponent(el)) {
+      addHandle(el.position[0], level.elevation + el.elevation + el.height + 0.14, el.position[1], 0x16a34a, { kind: "element", id: el.id, elevation: level.elevation });
+    } else if (isDevice(el) && !el.hostId) {
+      addHandle(el.position[0], level.elevation + el.elevation + 0.3, el.position[1], 0x16a34a, { kind: "element", id: el.id, elevation: level.elevation });
+    } else if (isOpening(el)) {
+      const host = model.elements.find((e) => e.id === el.hostId && isWall(e));
+      if (host && isWall(host)) {
+        const { ux, uz } = wallVector(host);
+        const cx = host.start[0] + ux * el.offset;
+        const cz = host.start[1] + uz * el.offset;
+        addHandle(cx, level.elevation + el.sill + el.height + 0.16, cz, 0xf59e0b, {
+          kind: "opening",
+          id: el.id,
+          hostId: host.id,
+          width: el.width,
+          elevation: level.elevation,
+        });
+      }
+    }
+
+    this.handlesGroup.visible = this.handleMeshes.length > 0;
+  }
+
+  /** Intersect the active pointer ray with a horizontal plane at `y`. */
+  private planeHit(y: number): Vec2 | null {
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -y);
+    const out = new THREE.Vector3();
+    if (!this.raycaster.ray.intersectPlane(plane, out)) return null;
+    if (this.state.options.snap) {
+      const g = this.state.options.grid || 0.25;
+      return [Math.round(out.x / g) * g, Math.round(out.z / g) * g];
+    }
+    return [out.x, out.z];
   }
 
   /** Enter key: closes a floor sketch / finishes a run; for walls it ends the chain. */
@@ -1236,8 +1463,9 @@ export class BimEngine {
    * material rebuild).
    */
   private applyVisuals(force = false) {
-    const { levelMode, activeLevelId, viewMode, discipline, cutHeight, hiddenIds, selectedId } =
+    const { levelMode, activeLevelId, viewMode, discipline, cutHeight, hiddenIds, selectedId, selectedIds } =
       this.state;
+    const multiSet = selectedIds && selectedIds.length > 0 ? new Set(selectedIds) : null;
     const mode: LevelMode = viewMode === "plan" ? "active" : levelMode;
     const ghostFactor = viewMode === "plan" ? 0.3 : 0.16;
     const hidden = hiddenIds.length ? new Set(hiddenIds) : null;
@@ -1261,9 +1489,11 @@ export class BimEngine {
       const highlight =
         id === selectedId
           ? { color: 0x2563eb, intensity: 0.38 }
-          : id === this.hoverId
-            ? { color: 0x3b82f6, intensity: 0.16 }
-            : null;
+          : multiSet?.has(id)
+            ? { color: 0x3b82f6, intensity: 0.26 }
+            : id === this.hoverId
+              ? { color: 0x3b82f6, intensity: 0.16 }
+              : null;
       const ghost = style === "ghost" ? ghostFactor : null;
       const showEdges = !this.isRendered3d() && style !== "ghost" && !this.fastNav;
       const look = `${style}|${clip.key}|${highlight ? highlight.color : "-"}|${this.fastNav ? 1 : 0}|${showEdges ? 1 : 0}`;
@@ -1531,6 +1761,68 @@ export class BimEngine {
 
   // ---- tools
 
+  /** Translucent floor tint + border for the currently selected room element. */
+  private syncRoomHighlight() {
+    const { model, selectedId } = this.state;
+    const room = selectedId
+      ? model.elements.find((e) => e.id === selectedId && isRoom(e))
+      : undefined;
+    if (!room || !isRoom(room) || room.points.length < 3) {
+      this.roomHighlight.visible = false;
+      this.roomHighlightKey = "";
+      return;
+    }
+    const level = model.levels.find((l) => l.id === room.levelId);
+    const y = (level?.elevation ?? 0) + 0.02;
+    const key = JSON.stringify([room.id, room.points, y]);
+    if (key !== this.roomHighlightKey) {
+      this.roomHighlightKey = key;
+      for (const child of [...this.roomHighlight.children]) {
+        this.roomHighlight.remove(child);
+        disposeObject(child);
+      }
+      const shape = new THREE.Shape(room.points.map((p) => new THREE.Vector2(p[0], -p[1])));
+      const fillGeo = new THREE.ShapeGeometry(shape);
+      fillGeo.rotateX(-Math.PI / 2);
+      const fill = new THREE.Mesh(
+        fillGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0x2563eb,
+          transparent: true,
+          opacity: 0.16,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        }),
+      );
+      fill.position.y = y;
+      fill.renderOrder = 4;
+      fill.raycast = () => {};
+
+      const borderPts = [...room.points, room.points[0]].map((p) => new THREE.Vector3(p[0], y + 0.01, p[1]));
+      const border = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(borderPts),
+        new THREE.LineBasicMaterial({ color: 0x2563eb, depthTest: false }),
+      );
+      border.renderOrder = 16;
+      border.raycast = () => {};
+      this.roomHighlight.add(fill, border);
+    }
+    this.roomHighlight.visible = true;
+  }
+
+  private emitReadout(text: string | null) {
+    if (!text || !this.pointerClient || !this.inside) {
+      this.cb.onCursorReadout?.(null);
+      return;
+    }
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.cb.onCursorReadout?.({
+      text,
+      x: this.pointerClient.x - rect.left + 16,
+      y: this.pointerClient.y - rect.top - 12,
+    });
+  }
+
   private hideGhosts() {
     this.marker.visible = false;
     this.wallGhost.visible = false;
@@ -1540,11 +1832,14 @@ export class BimEngine {
     this.runDrop.visible = false;
     this.itemGhost.visible = false;
     this.itemDrop.visible = false;
+    this.cb.onCursorReadout?.(null);
   }
 
   private refreshTool() {
     this.openingTarget = null;
     this.deviceTarget = null;
+    this.typedLength = "";
+    this.lastDrawDir = null;
     this.hideGhosts();
     this.updateTool();
   }
@@ -1560,13 +1855,25 @@ export class BimEngine {
 
     if (tool === "select") {
       this.hideGhosts();
+      // Highlight cursor when hovering a draggable handle
+      if (this.handleMeshes.length > 0) {
+        this.raycaster.setFromCamera(this.pointer, this.camera);
+        const hHit = this.raycaster.intersectObjects(this.handleMeshes, false)[0];
+        if (hHit) {
+          this.renderer.domElement.style.cursor = "grab";
+          this.cb.onStatus("Drag to move · snap follows grid");
+          this.requestRender();
+          return;
+        }
+      }
+      this.renderer.domElement.style.cursor = "";
       const hit = this.pick(this.pickableObjects());
       const id = hit ? this.elementIdOf(hit.object) : null;
       if (id !== this.hoverId) {
         this.hoverId = id;
         this.applyVisuals();
       }
-      this.cb.onStatus(id ? "Click to select" : "");
+      this.cb.onStatus(id ? "Click to select · Shift+click for multi-select" : "");
       this.requestRender();
       return;
     }
@@ -1624,8 +1931,9 @@ export class BimEngine {
     } else if (tool === "wall") {
       const type = wallTypeOf({ typeId: options.wallTypeId });
       if (this.drawStart) {
-        const dx = x - this.drawStart[0];
-        const dz = z - this.drawStart[1];
+        const endPt = this.applyTypedLength(this.drawStart, c.point);
+        const dx = endPt[0] - this.drawStart[0];
+        const dz = endPt[1] - this.drawStart[1];
         const len = Math.hypot(dx, dz);
         this.wallGhost.visible = len > 0.01;
         this.wallGhost.scale.set(Math.max(len, 0.01), options.wallHeight, type.thickness);
@@ -1636,11 +1944,18 @@ export class BimEngine {
         );
         this.wallGhost.rotation.set(0, -Math.atan2(dz, dx), 0);
         const angle = (((Math.atan2(-dz, dx) * 180) / Math.PI) + 360) % 360;
+        const readoutText = this.typedLength
+          ? `${this.typedLength}| m · ${angle.toFixed(0)}°`
+          : `${len.toFixed(2)} m · ${angle.toFixed(0)}°`;
+        this.emitReadout(readoutText);
         this.cb.onStatus(
-          `Length ${len.toFixed(2)} m · Angle ${angle.toFixed(0)}° · Click to place, Esc to finish`,
+          this.typedLength
+            ? `Typed ${this.typedLength} m · Enter to place · Esc to clear`
+            : `Length ${len.toFixed(2)} m · Angle ${angle.toFixed(0)}° · Type length + Enter, or click to place`,
         );
       } else {
         this.wallGhost.visible = false;
+        this.emitReadout(null);
         this.cb.onStatus(`x ${x.toFixed(2)}  z ${z.toFixed(2)} · Click to set the wall start`);
       }
     } else if (tool === "column") {
@@ -1657,6 +1972,13 @@ export class BimEngine {
       this.slabLine.geometry.dispose();
       this.slabLine.geometry = new THREE.BufferGeometry().setFromPoints(verts);
       this.slabLine.visible = verts.length >= 2;
+      if (pts.length >= 3) {
+        this.emitReadout(`${polygonArea(pts).toFixed(1)} m²`);
+      } else if (pts.length === 2) {
+        this.emitReadout(`${dist(pts[0], pts[1]).toFixed(2)} m`);
+      } else {
+        this.emitReadout(null);
+      }
       const what =
         tool === "roof" ? "roof footprint" : tool === "room" ? "room outline" : "floor";
       this.cb.onStatus(
@@ -1749,6 +2071,7 @@ export class BimEngine {
     this.measureDots.geometry = new THREE.BufferGeometry().setFromPoints(points);
     this.measureLine.visible = points.length > 1;
     this.measureDots.visible = points.length > 0;
+    this.emitReadout(pts.length >= 2 ? `${polylineLength(pts).toFixed(2)} m` : null);
     this.marker.visible = true;
     this.marker.position.set(c.point[0], y + 0.01, c.point[1]);
     (this.marker.material as THREE.MeshBasicMaterial).color.setHex(c.endpoint ? 0x22c55e : 0x0f172a);
@@ -2000,6 +2323,7 @@ export class BimEngine {
 
   private setPointer(e: PointerEvent) {
     const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointerClient = { x: e.clientX, y: e.clientY };
     this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
   }
@@ -2007,6 +2331,31 @@ export class BimEngine {
   private onPointerMove = (e: PointerEvent) => {
     if (this.rightDown && Math.hypot(e.clientX - this.rightDown.x, e.clientY - this.rightDown.y) > 5) {
       this.rightDown.moved = true;
+    }
+    if (this.activeDrag) {
+      this.setPointer(e);
+      const drag = this.activeDrag;
+      const pt = this.planeHit(drag.elevation);
+      if (!pt) return;
+      if (drag.kind === "wall-end") {
+        this.cb.onMoveWallPoint?.(drag.id, drag.which, pt);
+        this.emitReadout(`${pt[0].toFixed(2)}, ${pt[1].toFixed(2)}`);
+      } else if (drag.kind === "element") {
+        this.cb.onMoveElement?.(drag.id, pt);
+        this.emitReadout(`${pt[0].toFixed(2)}, ${pt[1].toFixed(2)}`);
+      } else if (drag.kind === "opening") {
+        const host = this.state.model.elements.find((el) => el.id === drag.hostId && isWall(el));
+        if (host && isWall(host)) {
+          const { len, ux, uz } = wallVector(host);
+          const raw = (pt[0] - host.start[0]) * ux + (pt[1] - host.start[1]) * uz;
+          const min = drag.width / 2 + OPENING_MARGIN;
+          const max = Math.max(min, len - drag.width / 2 - OPENING_MARGIN);
+          const offset = Number(Math.max(min, Math.min(max, raw)).toFixed(3));
+          this.cb.onMoveOpening?.(drag.id, offset);
+          this.emitReadout(`offset ${offset.toFixed(2)} m`);
+        }
+      }
+      return;
     }
     if (e.buttons !== 0) return; // dragging = camera navigation
     this.inside = true;
@@ -2017,6 +2366,11 @@ export class BimEngine {
 
   private onPointerLeave = () => {
     this.inside = false;
+    if (this.activeDrag) {
+      this.activeDrag = null;
+      this.controls.enabled = true;
+      this.renderer.domElement.style.cursor = "";
+    }
     this.hideGhosts();
     this.cb.onStatus("");
     if (this.hoverId) {
@@ -2027,11 +2381,43 @@ export class BimEngine {
   };
 
   private onPointerDown = (e: PointerEvent) => {
+    if (e.button === 0 && this.state.tool === "select" && this.handleMeshes.length > 0) {
+      this.setPointer(e);
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      const hit = this.raycaster.intersectObjects(this.handleMeshes, false)[0];
+      if (hit && hit.object.userData.handle) {
+        const d = hit.object.userData;
+        if (d.kind === "wall-end") {
+          this.activeDrag = { kind: "wall-end", id: d.id, which: d.which, elevation: d.elevation };
+        } else if (d.kind === "element") {
+          this.activeDrag = { kind: "element", id: d.id, elevation: d.elevation };
+        } else if (d.kind === "opening") {
+          this.activeDrag = {
+            kind: "opening",
+            id: d.id,
+            hostId: d.hostId,
+            width: d.width,
+            elevation: d.elevation,
+          };
+        }
+        this.controls.enabled = false;
+        this.renderer.domElement.style.cursor = "grabbing";
+        e.stopPropagation();
+        return;
+      }
+    }
     this.down = e.button === 0 ? { x: e.clientX, y: e.clientY } : null;
     this.rightDown = e.button === 2 ? { x: e.clientX, y: e.clientY, moved: false } : null;
   };
 
   private onPointerUp = (e: PointerEvent) => {
+    if (this.activeDrag) {
+      this.activeDrag = null;
+      this.controls.enabled = true;
+      this.renderer.domElement.style.cursor = "";
+      this.cb.onCursorReadout?.(null);
+      return;
+    }
     if (e.button === 2) {
       const r = this.rightDown;
       this.rightDown = null;
@@ -2063,7 +2449,7 @@ export class BimEngine {
     const { tool } = this.state;
     if (tool === "select") {
       const hit = this.pick(this.pickableObjects());
-      this.cb.onSelect(hit ? this.elementIdOf(hit.object) : null);
+      this.cb.onSelect(hit ? this.elementIdOf(hit.object) : null, this.shift);
       return;
     }
 

@@ -68,6 +68,8 @@ export default function WorkspacePanel({
   const [briefError, setBriefError] = useState<string | null>(null);
   /** Region for the next project created from this panel. */
   const [region, setRegion] = useState<RegionCode>(DEFAULT_REGION);
+  /** Project id currently awaiting inline delete confirmation. */
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const activeRegion = regionOf(region);
 
   /**
@@ -108,12 +110,19 @@ export default function WorkspacePanel({
     await create("empty", name, brief);
   }
 
-  async function remove(id: number, name: string) {
-    if (!window.confirm(`Delete “${name}”? This cannot be undone.`)) return;
+  async function remove(id: number) {
     setBusy(`del-${id}`);
-    await fetch(`/api/projects/${id}`, { method: "DELETE" });
-    setBusy(null);
-    router.refresh();
+    setError(null);
+    try {
+      const res = await fetch(`/api/projects/${id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("Could not delete the project. Please try again.");
+      setConfirmDeleteId(null);
+      router.refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not delete the project.");
+    } finally {
+      setBusy(null);
+    }
   }
 
   return (
@@ -251,19 +260,41 @@ export default function WorkspacePanel({
                   />
                   <div className="flex items-start justify-between gap-2">
                     <h4 className="truncate text-base font-semibold text-slate-900">{p.name}</h4>
-                    <button
-                      type="button"
-                      onClick={() => remove(p.id, p.name)}
-                      disabled={busy !== null}
-                      title="Delete project"
-                      className="relative z-10 rounded-md p-1.5 text-slate-300 transition hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
-                    >
-                      {busy === `del-${p.id}` ? (
-                        <Loader2 size={15} className="animate-spin" />
-                      ) : (
-                        <Trash2 size={15} />
-                      )}
-                    </button>
+                    {confirmDeleteId === p.id ? (
+                      <div className="relative z-10 flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => remove(p.id)}
+                          disabled={busy !== null}
+                          className="rounded-md bg-red-600 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-red-700 disabled:opacity-50"
+                        >
+                          {busy === `del-${p.id}` ? "Deleting…" : "Delete"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          disabled={busy !== null}
+                          className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(p.id)}
+                        disabled={busy !== null}
+                        title="Delete project"
+                        aria-label={`Delete ${p.name}`}
+                        className="relative z-10 rounded-md p-1.5 text-slate-300 transition hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                      >
+                        {busy === `del-${p.id}` ? (
+                          <Loader2 size={15} className="animate-spin" />
+                        ) : (
+                          <Trash2 size={15} />
+                        )}
+                      </button>
+                    )}
                   </div>
                   <p className="mt-1 text-xs text-slate-500">
                     {p.elementCount} elements · {p.levelCount} level{p.levelCount === 1 ? "" : "s"}{" "}

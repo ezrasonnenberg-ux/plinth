@@ -30,7 +30,7 @@ export default function Viewport({
     let engine: BimEngine;
     try {
       engine = new BimEngine(el, {
-        onSelect: (id) => cbRef.current.onSelect(id),
+        onSelect: (id, additive) => cbRef.current.onSelect(id, additive),
         onAddWall: (a, b) => cbRef.current.onAddWall(a, b),
         onAddColumn: (p) => cbRef.current.onAddColumn(p),
         onAddMember: (a, b) => cbRef.current.onAddMember(a, b),
@@ -39,8 +39,12 @@ export default function Viewport({
         onAddOpening: (h, o) => cbRef.current.onAddOpening(h, o),
         onAddRun: (pts) => cbRef.current.onAddRun(pts),
         onAddDevice: (p, h) => cbRef.current.onAddDevice(p, h),
+        onMoveWallPoint: (id, which, pt) => cbRef.current.onMoveWallPoint?.(id, which, pt),
+        onMoveElement: (id, pt) => cbRef.current.onMoveElement?.(id, pt),
+        onMoveOpening: (id, offset) => cbRef.current.onMoveOpening?.(id, offset),
         onContextMenu: (id, x, y) => cbRef.current.onContextMenu?.(id, x, y),
         onAddSection: (cut) => cbRef.current.onAddSection?.(cut),
+        onCursorReadout: (r) => cbRef.current.onCursorReadout?.(r),
         onStatus: (t) => cbRef.current.onStatus(t),
       });
     } catch (e) {

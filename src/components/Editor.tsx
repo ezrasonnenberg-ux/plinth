@@ -22,6 +22,7 @@ import {
   Maximize,
   MousePointer2,
   Box as CubeIcon,
+  ChevronDown,
   Palette,
   PanelRightClose,
   PanelRightOpen,
@@ -29,6 +30,7 @@ import {
   RectangleVertical,
   Redo2,
   Ruler,
+  Scissors,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -100,19 +102,20 @@ import { downloadText } from "@/lib/download";
 
 type SaveState = "saved" | "pending" | "saving" | "error";
 
-const TOOLS: { id: ToolId; label: string; key: string; icon: typeof BrickWall }[] = [
-  { id: "select", label: "Select", key: "V", icon: MousePointer2 },
-  { id: "wall", label: "Wall", key: "W", icon: BrickWall },
-  { id: "column", label: "Column", key: "C", icon: RectangleVertical },
-  { id: "item", label: "Item", key: "I", icon: Frame },
-  { id: "slab", label: "Floor", key: "F", icon: Square },
-  { id: "roof", label: "Roof", key: "R", icon: Home },
-  { id: "room", label: "Room", key: "O", icon: Armchair },
-  { id: "door", label: "Door", key: "D", icon: DoorOpen },
-  { id: "window", label: "Window", key: "N", icon: AppWindow },
-  { id: "run", label: "Run", key: "P", icon: Waypoints },
-  { id: "device", label: "Device", key: "E", icon: Plug },
-  { id: "measure", label: "Measure", key: "M", icon: Ruler },
+const TOOLS: { id: ToolId; label: string; key: string; icon: typeof BrickWall; group: "core" | "arch" | "open" | "mep" | "tool" }[] = [
+  { id: "select", label: "Select", key: "V", icon: MousePointer2, group: "core" },
+  { id: "wall", label: "Wall", key: "W", icon: BrickWall, group: "arch" },
+  { id: "column", label: "Column", key: "C", icon: RectangleVertical, group: "arch" },
+  { id: "item", label: "Item", key: "I", icon: Frame, group: "arch" },
+  { id: "slab", label: "Floor", key: "F", icon: Square, group: "arch" },
+  { id: "roof", label: "Roof", key: "R", icon: Home, group: "arch" },
+  { id: "room", label: "Room", key: "O", icon: Armchair, group: "arch" },
+  { id: "door", label: "Door", key: "D", icon: DoorOpen, group: "open" },
+  { id: "window", label: "Window", key: "N", icon: AppWindow, group: "open" },
+  { id: "run", label: "Run", key: "P", icon: Waypoints, group: "mep" },
+  { id: "device", label: "Device", key: "E", icon: Plug, group: "mep" },
+  { id: "measure", label: "Measure", key: "M", icon: Ruler, group: "tool" },
+  { id: "section", label: "Section", key: "X", icon: Scissors, group: "tool" },
 ];
 
 /** Construction-item catalogue, grouped so the tool bars list one category at a time. */
@@ -203,6 +206,26 @@ export default function Editor({
   );
   const buildingColorRef = useRef<string>(initialBuildingColor ?? DEFAULT_BUILDING_COLOR);
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [cursorReadout, setCursorReadout] = useState<{ text: string; x: number; y: number } | null>(null);
+  const colorMenuRef = useRef<HTMLDivElement>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+
+  // Close top-bar popovers when clicking outside them
+  useEffect(() => {
+    if (!colorPickerOpen && !exportMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (colorPickerOpen && colorMenuRef.current && !colorMenuRef.current.contains(target)) {
+        setColorPickerOpen(false);
+      }
+      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(target)) {
+        setExportMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [colorPickerOpen, exportMenuOpen]);
   /** Project brief (what the client asked for); saved with the metadata, null when none. */
   const [brief, setBrief] = useState<ProjectBrief | null>(initialBrief ?? null);
   const briefRef = useRef<ProjectBrief | null>(initialBrief ?? null);
@@ -375,6 +398,15 @@ export default function Editor({
     [...initialModel.levels].sort((a, b) => a.elevation - b.elevation)[0].id,
   );
   const [selectedChoice, setSelectedChoice] = useState<string | null>(null);
+  const [extraSelected, setExtraSelected] = useState<string[]>([]);
+  const selectedIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (selectedChoice && findElement(model, selectedChoice)) ids.add(selectedChoice);
+    for (const id of extraSelected) {
+      if (findElement(model, id)) ids.add(id);
+    }
+    return [...ids];
+  }, [model, selectedChoice, extraSelected]);
   const [tab, setTab] = useState<SideTab>("properties");
   /** The right-hand panel can be collapsed to a slim rail to give the model the whole width. */
   const [panelOpen, setPanelOpen] = useState(true);
@@ -558,6 +590,7 @@ export default function Editor({
       model,
       activeLevelId: activeLevel.id,
       selectedId,
+      selectedIds,
       tool,
       options,
       viewMode,
@@ -576,6 +609,7 @@ export default function Editor({
       model,
       activeLevel.id,
       selectedId,
+      selectedIds,
       tool,
       options,
       viewMode,
@@ -647,11 +681,14 @@ export default function Editor({
   );
 
   const deleteSelected = useCallback(() => {
-    if (!selectedId) return;
-    mutate((m) => removeElement(m, selectedId));
-    setHiddenIds((cur) => cur.filter((h) => h !== selectedId));
+    const targets = selectedIds.length > 0 ? selectedIds : selectedId ? [selectedId] : [];
+    if (targets.length === 0) return;
+    mutate((m) => targets.reduce((cur, id) => removeElement(cur, id), m));
+    const drop = new Set(targets);
+    setHiddenIds((cur) => cur.filter((h) => !drop.has(h)));
     setSelectedChoice(null);
-  }, [mutate, selectedId]);
+    setExtraSelected([]);
+  }, [mutate, selectedId, selectedIds]);
 
   const updateLevel = useCallback(
     (id: string, patch: Partial<Level>) =>
@@ -901,7 +938,19 @@ export default function Editor({
 
   // ------------------------------------------------------------------ engine callbacks
   const callbacks: EngineCallbacks = {
-    onSelect: (id) => {
+    onSelect: (id, additive) => {
+      if (additive && id) {
+        if (selectedIds.includes(id)) {
+          const rest = selectedIds.filter((x) => x !== id);
+          setSelectedChoice(rest[rest.length - 1] ?? null);
+          setExtraSelected(rest.slice(0, -1));
+        } else {
+          setExtraSelected((cur) => (selectedChoice ? [...new Set([...cur, selectedChoice])] : cur));
+          setSelectedChoice(id);
+        }
+        return;
+      }
+      setExtraSelected([]);
       setSelectedChoice(id);
       if (id) {
         const el = findElement(modelRef.current, id);
@@ -909,6 +958,9 @@ export default function Editor({
         setTab("properties");
       }
     },
+    onMoveWallPoint: (id, which, pt) => moveWallPoint(id, which, pt),
+    onMoveElement: (id, pt) => updateElement(id, { position: pt } as Partial<BimElement>, `move:${id}`),
+    onMoveOpening: (id, offset) => updateElement(id, { offset } as Partial<BimElement>, `opoff:${id}`),
     onAddWall: (start, end) =>
       addElement({
         id: uid("w-"),
@@ -1045,6 +1097,7 @@ export default function Editor({
       setSections((cur) => [...cur, cut]);
       setTool("select");
     },
+    onCursorReadout: setCursorReadout,
   };
 
   // ------------------------------------------------------------------ help
@@ -1102,9 +1155,70 @@ export default function Editor({
         redo();
         return;
       }
+      if (mod && k === "s") {
+        e.preventDefault();
+        setSaveState((prev) => (prev === "saved" ? "saved" : "pending"));
+        version.current += 1;
+        return;
+      }
+      if (mod && k === "d") {
+        e.preventDefault();
+        const cur = selectedId ? findElement(modelRef.current, selectedId) : undefined;
+        if (cur && !isOpening(cur)) {
+          const offset = 0.6;
+          const dupId = uid(cur.type);
+          const shifted: BimElement =
+            cur.type === "wall" || cur.type === "member"
+              ? {
+                  ...cur,
+                  id: dupId,
+                  start: [cur.start[0] + offset, cur.start[1] + offset],
+                  end: [cur.end[0] + offset, cur.end[1] + offset],
+                }
+              : cur.type === "column" || cur.type === "component"
+                ? {
+                    ...cur,
+                    id: dupId,
+                    position: [cur.position[0] + offset, cur.position[1] + offset],
+                  }
+                : cur.type === "device"
+                  ? {
+                      ...cur,
+                      id: dupId,
+                      hostId: undefined,
+                      offset: undefined,
+                      position: [cur.position[0] + offset, cur.position[1] + offset],
+                    }
+                  : cur.type === "slab" || cur.type === "roof" || cur.type === "room" || cur.type === "run"
+                    ? {
+                        ...cur,
+                        id: dupId,
+                        points: cur.points.map(([px, pz]) => [px + offset, pz + offset]),
+                      }
+                    : cur;
+          if (shifted.id !== cur.id) {
+            mutate((m) => ({ ...m, elements: [...m.elements, shifted] }));
+            setSelectedChoice(dupId);
+          }
+        }
+        return;
+      }
       if (mod || e.altKey) return;
+      // Route digits / '.' / Backspace / Enter / Escape to mid-stroke typed length input first
+      if (engineRef.current?.handleLengthKey(e.key)) {
+        e.preventDefault();
+        return;
+      }
       if (e.key === "Escape") {
-        // unwind one layer at a time: menu, help, then panels, then drawing, then tool
+        // unwind one layer at a time: popovers, menu, help, panels, drawing, then tool
+        if (colorPickerOpen) {
+          setColorPickerOpen(false);
+          return;
+        }
+        if (exportMenuOpen) {
+          setExportMenuOpen(false);
+          return;
+        }
         if (contextMenu) {
           setContextMenu(null);
           return;
@@ -1127,7 +1241,10 @@ export default function Editor({
         }
         if (engineRef.current?.isDrawing()) engineRef.current.cancelDrawing();
         else if (tool !== "select") selectTool("select");
-        else setSelectedChoice(null);
+        else {
+          setSelectedChoice(null);
+          setExtraSelected([]);
+        }
         return;
       }
       if (k === "?" || k === "h") {
@@ -1226,12 +1343,15 @@ export default function Editor({
                   </span>
                 </label>
               )}
-              <div className="relative">
+              <div ref={colorMenuRef} className="relative">
                 <button
                   type="button"
                   title="Exterior building colour"
                   aria-expanded={colorPickerOpen}
-                  onClick={() => setColorPickerOpen((v) => !v)}
+                  onClick={() => {
+                    setColorPickerOpen((v) => !v);
+                    setExportMenuOpen(false);
+                  }}
                   className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
                 >
                   <Palette size={13} className="shrink-0 text-slate-500" />
@@ -1244,11 +1364,16 @@ export default function Editor({
                   <div
                     role="menu"
                     aria-label="Exterior building colours"
-                    className="absolute left-0 top-full z-40 mt-1.5 w-52 rounded-lg border border-slate-200 bg-white p-2.5 shadow-lg"
+                    className="absolute left-0 top-full z-40 mt-1.5 w-56 rounded-lg border border-slate-200 bg-white p-2.5 shadow-lg"
                   >
-                    <p className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-                      Exterior colour
-                    </p>
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                        Exterior colour
+                      </p>
+                      <span className="truncate text-[11px] font-medium text-slate-600">
+                        {EARTHY_BUILDING_COLORS.find((c) => c.hex === buildingColor)?.name ?? "Custom"}
+                      </span>
+                    </div>
                     <div className="grid grid-cols-5 gap-1.5">
                       {EARTHY_BUILDING_COLORS.map((c) => {
                         const active = buildingColor === c.hex;
@@ -1325,28 +1450,60 @@ export default function Editor({
           <IconButton title="Redo (Ctrl+Shift+Z)" disabled={!canRedo} onClick={redo}>
             <Redo2 size={16} />
           </IconButton>
-          <IconButton
-            title="Export model as JSON"
-            onClick={() =>
-              downloadText(`${name || "model"}.json`, JSON.stringify(model, null, 2), "application/json")
-            }
-          >
-            <Download size={16} />
-          </IconButton>
-          <button
-            type="button"
-            title="Export an IFC 4 file that opens in any IFC-compatible tool or viewer"
-            onClick={() =>
-              downloadText(
-                `${name || "model"}.ifc`,
-                modelToIfc(model, name || "Untitled project"),
-                "application/x-step",
-              )
-            }
-            className="flex items-center gap-1.5 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
-          >
-            IFC
-          </button>
+          <div ref={exportMenuRef} className="relative">
+            <button
+              type="button"
+              title="Export model (JSON, IFC 4)"
+              aria-expanded={exportMenuOpen}
+              onClick={() => {
+                setExportMenuOpen((v) => !v);
+                setColorPickerOpen(false);
+              }}
+              className="flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+            >
+              <Download size={14} /> Export <ChevronDown size={12} className="text-slate-400" />
+            </button>
+            {exportMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Export options"
+                className="absolute right-0 top-full z-40 mt-1.5 w-44 rounded-lg border border-slate-200 bg-white p-1 shadow-lg"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    downloadText(
+                      `${name || "model"}.ifc`,
+                      modelToIfc(model, name || "Untitled project"),
+                      "application/x-step",
+                    );
+                    setExportMenuOpen(false);
+                  }}
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-slate-700 transition hover:bg-slate-100"
+                >
+                  <span>IFC 4 (.ifc)</span>
+                  <span className="text-[10px] text-slate-400">BIM</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    downloadText(
+                      `${name || "model"}.json`,
+                      JSON.stringify(model, null, 2),
+                      "application/json",
+                    );
+                    setExportMenuOpen(false);
+                  }}
+                  className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-slate-700 transition hover:bg-slate-100"
+                >
+                  <span>JSON (.json)</span>
+                  <span className="text-[10px] text-slate-400">Data</span>
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             title="Issued drawing set: cover & index, plans, sections, elevations, schedules and service plans"
@@ -1426,24 +1583,27 @@ export default function Editor({
 
       <div className="flex min-h-0 flex-1">
         <nav className="flex w-14 shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-slate-200 bg-white py-2">
-          {TOOLS.map((t) => {
+          {TOOLS.map((t, i) => {
             const Icon = t.icon;
             const active = tool === t.id;
+            const showDivider = i > 0 && TOOLS[i - 1].group !== t.group;
             return (
-              <button
-                key={t.id}
-                type="button"
-                title={`${t.label} (${t.key})`}
-                onClick={() => selectTool(t.id)}
-                className={`flex h-11 w-11 flex-col items-center justify-center gap-0.5 rounded-lg text-[9px] font-medium transition ${
-                  active
-                    ? "bg-blue-600 text-white shadow-sm"
-                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-                }`}
-              >
-                <Icon size={18} />
-                {t.label}
-              </button>
+              <div key={t.id} className="flex w-full flex-col items-center">
+                {showDivider && <div className="my-1 h-px w-8 bg-slate-200" aria-hidden="true" />}
+                <button
+                  type="button"
+                  title={`${t.label} (${t.key})`}
+                  onClick={() => selectTool(t.id)}
+                  className={`flex h-11 w-11 flex-col items-center justify-center gap-0.5 rounded-lg text-[9px] font-medium transition ${
+                    active
+                      ? "bg-blue-600 text-white shadow-sm"
+                      : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                  }`}
+                >
+                  <Icon size={18} />
+                  {t.label}
+                </button>
+              </div>
             );
           })}
         </nav>
@@ -1451,9 +1611,45 @@ export default function Editor({
         <main className="relative min-w-0 flex-1 overflow-hidden">
           <Viewport state={engineState} callbacks={callbacks} onEngine={onEngine} />
 
+          {/* floating cursor dimension readout while drawing / measuring */}
+          {cursorReadout && (
+            <div
+              className="pointer-events-none absolute z-20 rounded-md bg-slate-900/90 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white shadow-md backdrop-blur"
+              style={{ left: cursorReadout.x, top: cursorReadout.y }}
+            >
+              {cursorReadout.text}
+            </div>
+          )}
+
+          {/* 3D orientation / quick camera presets */}
+          {viewMode === "3d" && (
+            <div
+              aria-label="Camera views"
+              className="absolute bottom-3 right-3 z-10 flex items-center gap-0.5 rounded-lg border border-slate-200 bg-white/90 p-1 shadow-sm backdrop-blur"
+            >
+              <span
+                title="North is −Z"
+                className="mr-1 grid h-5 w-5 place-items-center rounded bg-slate-900 text-[10px] font-bold text-white"
+              >
+                N
+              </span>
+              {(["iso", "top", "front", "back", "left", "right"] as const).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  title={`Jump to ${preset} view`}
+                  onClick={() => engineRef.current?.setCameraPreset(preset)}
+                  className="rounded px-1.5 py-0.5 text-[10px] font-medium capitalize text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          )}
+
           {/* context options bar */}
           {tool !== "select" && (
-            <div className="absolute left-1/2 top-3 z-10 flex max-w-[calc(100%-2rem)] -translate-x-1/2 flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-lg backdrop-blur">
+            <div className="absolute left-1/2 top-12 z-10 flex max-w-[calc(100%-2rem)] -translate-x-1/2 flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-lg backdrop-blur">
               {tool === "wall" && (
                 <>
                   <SelectField
@@ -1663,6 +1859,11 @@ export default function Editor({
             {sections.length > 0 && (
               <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-white">
                 {sections.length} section{sections.length === 1 ? "" : "s"}
+              </span>
+            )}
+            {selectedIds.length > 1 && (
+              <span className="rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                {selectedIds.length} selected
               </span>
             )}
             {hiddenIds.length > 0 && (
