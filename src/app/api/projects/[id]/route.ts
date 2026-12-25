@@ -1,4 +1,4 @@
-import { parseSheetMeta } from "@/lib/bim/drawings/types";
+import { parseProjectMeta } from "@/lib/bim/projectMeta";
 import { deleteProject, getProject, saveProject } from "@/lib/bim/repo";
 import { parseModel } from "@/lib/bim/validate";
 
@@ -20,7 +20,7 @@ export async function GET(_req: Request, ctx: Ctx) {
   return Response.json({
     project: { id: found.project.id, name: found.project.name },
     model: found.model,
-    meta: parseSheetMeta(found.project.meta) ?? {},
+    meta: parseProjectMeta(found.project.meta) ?? {},
   });
 }
 
@@ -37,8 +37,8 @@ export async function PUT(request: Request, ctx: Ctx) {
   if (!model) return Response.json({ error: "Invalid model" }, { status: 422 });
   const name =
     typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : undefined;
-  // only known issue fields are stored; absence leaves the stored metadata alone
-  const parsed = parseSheetMeta(body.meta);
+  // only known fields are stored (issue information + region); absence leaves the stored metadata alone
+  const parsed = parseProjectMeta(body.meta);
   const meta = parsed ? { ...parsed } : null;
   const ok = await saveProject(id, name, model, meta);
   if (!ok) return Response.json({ error: "Not found" }, { status: 404 });

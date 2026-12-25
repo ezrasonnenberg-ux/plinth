@@ -75,6 +75,124 @@ export interface ColumnEl {
   width: number;
   depth: number;
   height: number;
+  /** Catalogue pillar this column was placed from; absent on plain columns. */
+  typeId?: string;
+}
+
+// ------------------------------------------------------------------ construction items
+
+/**
+ * The construction-item catalogue: common beams, pillars and joints.
+ *
+ * Like the wall / run / device types, these are *types* shared by instances: an
+ * instance stores its own dimensions (so it can be edited or stretched), and the
+ * catalogue entry supplies the section shape, material and default colour.
+ *
+ * Field meanings by category:
+ *  - beam   – `width` across the axis, `depth` vertical, `defaultElevation` soffit;
+ *  - pillar – `width` × `depth` plan footprint, `defaultHeight` vertical;
+ *  - joint  – `width` × `depth` plan footprint, `defaultHeight` vertical.
+ */
+export type ItemCategory = "beam" | "pillar" | "joint";
+export type ItemMaterial = "steel" | "timber" | "concrete" | "masonry";
+
+export interface ItemType {
+  id: string;
+  name: string;
+  category: ItemCategory;
+  material: ItemMaterial;
+  /** Section profile: rect (sawn / cast), ibeam (rolled steel), round (piles, posts). */
+  shape: "rect" | "round" | "ibeam";
+  /** Across-width, or diameter when round (m). */
+  width: number;
+  /** Beam: vertical depth. Pillar / joint: plan depth (m). */
+  depth: number;
+  /** Beam: default soffit height above the level. Joint: default base height (m). */
+  defaultElevation: number;
+  /** Pillar / joint: default height above the base (m). */
+  defaultHeight: number;
+  color: string;
+}
+
+export const ITEM_TYPES: ItemType[] = [
+  // beams — straight members; an instance may add `rise` to arch it
+  { id: "beam-steel-203", name: "Steel I-beam 203 × 133", category: "beam", material: "steel", shape: "ibeam", width: 0.133, depth: 0.203, defaultElevation: 2.5, defaultHeight: 0, color: "#6b7280" },
+  { id: "beam-steel-305", name: "Steel I-beam 305 × 165", category: "beam", material: "steel", shape: "ibeam", width: 0.165, depth: 0.305, defaultElevation: 2.5, defaultHeight: 0, color: "#6b7280" },
+  { id: "beam-timber-50x150", name: "Timber joist 50 × 150", category: "beam", material: "timber", shape: "rect", width: 0.05, depth: 0.15, defaultElevation: 2.5, defaultHeight: 0, color: "#b98a56" },
+  { id: "beam-timber-75x200", name: "Timber beam 75 × 200", category: "beam", material: "timber", shape: "rect", width: 0.075, depth: 0.2, defaultElevation: 2.5, defaultHeight: 0, color: "#b98a56" },
+  { id: "beam-concrete-200x300", name: "Concrete beam 200 × 300", category: "beam", material: "concrete", shape: "rect", width: 0.2, depth: 0.3, defaultElevation: 2.5, defaultHeight: 0, color: "#b4b8be" },
+  { id: "beam-concrete-300x450", name: "Concrete beam 300 × 450", category: "beam", material: "concrete", shape: "rect", width: 0.3, depth: 0.45, defaultElevation: 2.5, defaultHeight: 0, color: "#b4b8be" },
+  // pillars — placed as column elements
+  { id: "pillar-concrete-300", name: "Concrete pillar 300 × 300", category: "pillar", material: "concrete", shape: "rect", width: 0.3, depth: 0.3, defaultElevation: 0, defaultHeight: 2.8, color: "#c4c8ce" },
+  { id: "pillar-concrete-round-300", name: "Concrete pillar Ø300", category: "pillar", material: "concrete", shape: "round", width: 0.3, depth: 0.3, defaultElevation: 0, defaultHeight: 2.8, color: "#c4c8ce" },
+  { id: "pillar-steel-150", name: "Steel post 150 × 150", category: "pillar", material: "steel", shape: "rect", width: 0.15, depth: 0.15, defaultElevation: 0, defaultHeight: 2.8, color: "#6b7280" },
+  { id: "pillar-timber-150", name: "Timber post 150 × 150", category: "pillar", material: "timber", shape: "rect", width: 0.15, depth: 0.15, defaultElevation: 0, defaultHeight: 2.8, color: "#b98a56" },
+  // joints — point items: connections, plates, brackets
+  { id: "joint-steel-cleat", name: "Steel cleat 150", category: "joint", material: "steel", shape: "rect", width: 0.15, depth: 0.15, defaultElevation: 0, defaultHeight: 0.15, color: "#6b7280" },
+  { id: "joint-base-plate", name: "Base plate 300 × 300 × 20", category: "joint", material: "steel", shape: "rect", width: 0.3, depth: 0.3, defaultElevation: 0, defaultHeight: 0.02, color: "#4b5563" },
+  { id: "joint-timber-bracket", name: "Timber bracket 90 × 90", category: "joint", material: "timber", shape: "rect", width: 0.09, depth: 0.09, defaultElevation: 0, defaultHeight: 0.12, color: "#b98a56" },
+];
+
+export const ITEM_CATEGORY_LABEL: Record<ItemCategory, string> = {
+  beam: "Beam",
+  pillar: "Pillar",
+  joint: "Joint",
+};
+
+export function itemTypeById(id: string): ItemType {
+  return ITEM_TYPES.find((t) => t.id === id) ?? ITEM_TYPES[0];
+}
+
+export function itemTypesOf(category: ItemCategory): ItemType[] {
+  return ITEM_TYPES.filter((t) => t.category === category);
+}
+
+/** Catalogue entry of an instance; falls back to the first item of `category`. */
+export function itemTypeOf(el: { typeId?: string }, category?: ItemCategory): ItemType {
+  const hit = el.typeId ? ITEM_TYPES.find((t) => t.id === el.typeId) : undefined;
+  if (hit) return hit;
+  return (category && ITEM_TYPES.find((t) => t.category === category)) || ITEM_TYPES[0];
+}
+
+/**
+ * A beam / linear member between two plan points (joists, braces, lintels, arches …).
+ *
+ * `elevation` is the soffit height above the level. A straight member keeps that
+ * soffit along its whole length; when `rise` is set the member is an arc that
+ * springs from the soffit at both ends and crowns `rise` metres higher at
+ * mid-span (a 0.6 m rise on a 3 m span is a shallow arch).
+ */
+export interface MemberEl {
+  id: string;
+  type: "member";
+  levelId: string;
+  typeId: string;
+  start: Vec2;
+  end: Vec2;
+  /** Across-width (or diameter when the catalogue item is round), m. */
+  width: number;
+  /** Vertical depth of the section, m. */
+  depth: number;
+  /** Soffit height above the level, m. */
+  elevation: number;
+  /** Arc rise above the chord at mid-span, m; absent / 0 = straight member. */
+  rise?: number;
+}
+
+/** A point item on a level: connection, base plate, bracket, fixing … */
+export interface ComponentEl {
+  id: string;
+  type: "component";
+  levelId: string;
+  typeId: string;
+  position: Vec2;
+  /** Rotation about the vertical axis (radians), same convention as walls. */
+  rotation: number;
+  /** Base height above the level, m. */
+  elevation: number;
+  width: number;
+  depth: number;
+  height: number;
 }
 
 export interface SlabEl {
@@ -93,6 +211,21 @@ export interface RoofEl {
   points: Vec2[];
   rise: number;
   overhang: number;
+}
+
+/**
+ * A named region of a level ("Lounge", "Bedroom 2" …). Rooms carry no geometry
+ * of their own: they name a footprint polygon and give the 3D viewport, the
+ * plans, the storey map and the schedules something to print at its centroid.
+ */
+export interface RoomEl {
+  id: string;
+  type: "room";
+  levelId: string;
+  /** User-facing name shown on every label. */
+  name: string;
+  /** Footprint polygon in plan coordinates [x, z]; at least 3 points. */
+  points: Vec2[];
 }
 
 /** Hosted elements: they only make sense relative to a wall. */
@@ -275,9 +408,12 @@ export interface ServiceDeviceEl {
 export type BimElement =
   | WallEl
   | ColumnEl
+  | MemberEl
+  | ComponentEl
   | SlabEl
   | OpeningEl
   | RoofEl
+  | RoomEl
   | ServiceRunEl
   | ServiceDeviceEl;
 export type ElementType = BimElement["type"];
@@ -291,14 +427,45 @@ export type ToolId =
   | "select"
   | "wall"
   | "column"
+  | "item"
   | "slab"
   | "door"
   | "window"
   | "roof"
+  | "room"
   | "run"
-  | "device";
+  | "device"
+  | "measure"
+  | "section";
 export type ViewMode = "3d" | "plan";
 export type LevelMode = "all" | "ghost" | "active";
+
+/** Axis of a user-defined section cut. */
+export type SectionAxis = "x" | "y" | "z";
+
+/**
+ * A section cut: everything on one side of an axis-aligned plane is clipped
+ * away. `flip` picks the retained side – false keeps the low side (<= offset),
+ * true keeps the high side (>= offset).
+ */
+export interface SectionCut {
+  id: string;
+  axis: SectionAxis;
+  /** World coordinate of the cut along `axis` (metres). */
+  offset: number;
+  flip: boolean;
+}
+
+/** A camera snapshot: enough to restore the view a saved viewpoint was taken from. */
+export interface CameraView {
+  mode: ViewMode;
+  /** Camera position (perspective) or plan camera height position. */
+  position: [number, number, number];
+  /** Orbit / pan target. */
+  target: [number, number, number];
+  /** Orthographic zoom (plan view only; 1 in 3D). */
+  zoom: number;
+}
 
 export interface ToolOptions {
   wallTypeId: string;
@@ -316,6 +483,10 @@ export interface ToolOptions {
   /** service device tool: type id and mount height above the level */
   deviceTypeId: string;
   deviceElevation: number;
+  /** Item tool: catalogue item being placed, its height above the level and (beams) arc rise. */
+  itemTypeId: string;
+  itemElevation: number;
+  itemRise: number;
   snap: boolean;
   grid: number;
 }
@@ -323,18 +494,24 @@ export interface ToolOptions {
 export const CATEGORY_LABEL: Record<ElementType, string> = {
   wall: "Wall",
   column: "Column",
+  member: "Beam / member",
+  component: "Component",
   slab: "Floor / Slab",
   door: "Door",
   window: "Window",
   roof: "Roof",
+  room: "Room",
   run: "Service run",
   device: "Service device",
 };
 
 export const isWall = (e: BimElement): e is WallEl => e.type === "wall";
 export const isColumn = (e: BimElement): e is ColumnEl => e.type === "column";
+export const isMember = (e: BimElement): e is MemberEl => e.type === "member";
+export const isComponent = (e: BimElement): e is ComponentEl => e.type === "component";
 export const isSlab = (e: BimElement): e is SlabEl => e.type === "slab";
 export const isRoof = (e: BimElement): e is RoofEl => e.type === "roof";
+export const isRoom = (e: BimElement): e is RoomEl => e.type === "room";
 export const isOpening = (e: BimElement): e is OpeningEl =>
   e.type === "door" || e.type === "window";
 export const isRun = (e: BimElement): e is ServiceRunEl => e.type === "run";
@@ -347,13 +524,32 @@ export const systemOf = (e: BimElement): ServiceSystem | "architecture" =>
 const MARK_PREFIX: Record<ElementType, string> = {
   wall: "W",
   column: "C",
+  member: "BM",
+  component: "J",
   slab: "S",
   door: "D",
   window: "WN",
   roof: "RF",
+  room: "RM",
   run: "SR",
   device: "SD",
 };
+
+/**
+ * Next free default room name ("Room 1", "Room 2" …): one above the highest
+ * number already in use, so deleting "Room 2" does not reuse the name of a room
+ * the user still remembers.
+ */
+export function nextRoomName(model: BimModel): string {
+  let max = 0;
+  for (const e of model.elements) {
+    if (!isRoom(e)) continue;
+    const m = /^Room\s+(\d+)$/i.exec(e.name.trim());
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  const count = model.elements.filter(isRoom).length;
+  return `Room ${Math.max(max, count) + 1}`;
+}
 
 /** Human readable "marks" (W-01, D-03 …) derived from element order. */
 export function computeMarks(model: BimModel): Map<string, string> {

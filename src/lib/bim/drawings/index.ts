@@ -1,5 +1,15 @@
 import type { BimModel, Level } from "../types";
-import { isDevice, isRun } from "../types";
+import {
+  isColumn,
+  isComponent,
+  isDevice,
+  isMember,
+  isRoof,
+  isRun,
+  isSlab,
+  isWall,
+} from "../types";
+import { regionOf, type RegionCode } from "@/lib/code/jurisdictions";
 import { buildSchedules } from "../quantities";
 import { coverPrims, type IndexRow } from "./cover";
 import { ELEVATION_SIDES, drawElevation } from "./elevation";
@@ -33,6 +43,8 @@ import {
 export interface SheetSetOptions {
   /** Date used when the metadata carries no issue date. */
   today?: Date;
+  /** Building-regulations region; printed on the cover as the stated basis. */
+  region?: RegionCode;
 }
 
 /** Section planes: two cuts through the middle of the footprint. */
@@ -94,6 +106,25 @@ export function planLevels(model: BimModel): Level[] {
 }
 
 const r2 = (v: number) => Math.round(v * 100) / 100;
+
+/**
+ * A level that carries nothing but roofs is a roof plan rather than a floor
+ * plan, and gets its own title and note.
+ */
+function roofOnlyLevel(model: BimModel, level: Level): boolean {
+  const onLevel = model.elements.filter((e) => e.levelId === level.id);
+  return (
+    onLevel.some(isRoof) &&
+    !onLevel.some(
+      (e) => isWall(e) || isSlab(e) || isColumn(e) || isMember(e) || isComponent(e),
+    )
+  );
+}
+
+/** Sheet title for a level plan: "Roof plan", or "<level> floor plan". */
+function planTitle(model: BimModel, level: Level): string {
+  return roofOnlyLevel(model, level) ? `${level.name} plan` : `${level.name} floor plan`;
+}
 
 /**
  * A compact preview of the model's first floor plan: the same vector linework
@@ -193,17 +224,17 @@ export function buildSheetSet(
   const markers = sectionMarkers(sections, sectionNumbers);
   const hasFabric = levels.some((l) => levelHasFabric(model, l.id));
 
-  // ---- floor plans (A-101 …)
+  // ---- floor plans (A-101 …); a roofs-only level becomes a roof plan
   levels.forEach((level, i) => {
+    const title = planTitle(model, level);
     const drawing = drawPlan(model, level, { markers: hasFabric ? markers : undefined });
-    const prims: Prim[] = [
-      ...drawing.prims,
-      caption(`${level.name} floor plan`, drawing.view.label),
-    ];
+    const prims: Prim[] = [...drawing.prims, caption(title, drawing.view.label)];
     sheets.push(
-      makeSheet(`A-${101 + i}`, `${level.name} floor plan`, "plan", drawing.view.label, prims, {
+      makeSheet(`A-${101 + i}`, title, "plan", drawing.view.label, prims, {
         levelId: level.id,
-        note: "Wall tags show wall type; all dimensions in metres.",
+        note: roofOnlyLevel(model, level)
+          ? "Dashed outline is the eave overhang; all dimensions in metres."
+          : "Wall tags show wall type; all dimensions in metres.",
       }),
     );
   });
@@ -243,10 +274,12 @@ export function buildSheetSet(
     );
   });
 
-  // ---- service plans (A-501 …), only when services exist
-  const anyServices = model.elements.some((e) => isDevice(e) || isRun(e));
-  if (anyServices) {
-    levels.forEach((level, i) => {
+  // ---- service plans (A-501 …): only the levels that actually carry services
+  const serviceLevels = levels.filter((level) =>
+    model.elements.some((e) => e.levelId === level.id && (isDevice(e) || isRun(e))),
+  );
+  if (serviceLevels.length > 0) {
+    serviceLevels.forEach((level, i) => {
       const bg = drawPlan(model, level, { light: true, region: DRAW_AREA, north: true, pad: 22 });
       const layer = drawServices(model, level, bg.view, { region: DRAW_AREA });
       sheets.push(
@@ -275,7 +308,7 @@ export function buildSheetSet(
     "Cover & drawing index",
     "cover",
     "—",
-    coverPrims(model, meta, rows, DRAW_AREA),
+    coverPrims(model, meta, rows, DRAW_AREA, opts.region ? regionOf(opts.region).basis : undefined),
     { note: "Key plan, drawing index and issue information for the whole set." },
   );
 

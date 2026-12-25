@@ -1,6 +1,25 @@
-import type { BimModel, ColumnEl, RoofEl, Vec2, WallEl } from "../types";
-import { isColumn, isDevice, isOpening, isRoof, isRun, isSlab, isWall, wallTypeOf } from "../types";
-import { devicePosition, offsetPolygon, polygonCentroid, wallExtensions, wallVector } from "../rules";
+import type { BimModel, ColumnEl, ComponentEl, MemberEl, RoofEl, Vec2, WallEl } from "../types";
+import {
+  isColumn,
+  isComponent,
+  isDevice,
+  isMember,
+  isOpening,
+  isRoof,
+  isRoom,
+  isRun,
+  isSlab,
+  isWall,
+  wallTypeOf,
+} from "../types";
+import {
+  devicePosition,
+  memberCrown,
+  offsetPolygon,
+  polygonCentroid,
+  wallExtensions,
+  wallVector,
+} from "../rules";
 
 /** Footprint geometry shared by plans, sections and elevations. */
 
@@ -41,6 +60,56 @@ export function columnQuad(c: ColumnEl): Vec2[] {
   ];
 }
 
+/**
+ * Plan outline of a beam / member: the straight chord rectangle, `width` across.
+ * An arched member still projects to its chord in plan – the curve lives in the
+ * vertical plane through the chord.
+ */
+export function memberQuad(m: MemberEl): Vec2[] {
+  const dx = m.end[0] - m.start[0];
+  const dz = m.end[1] - m.start[1];
+  const len = Math.hypot(dx, dz);
+  if (len < 1e-9) {
+    const t = m.width / 2;
+    const [x, z] = m.start;
+    return [
+      [x - t, z - t],
+      [x + t, z - t],
+      [x + t, z + t],
+      [x - t, z + t],
+    ];
+  }
+  const ux = dx / len;
+  const uz = dz / len;
+  const t = m.width / 2;
+  const nx = uz * t;
+  const nz = -ux * t;
+  return [
+    [m.start[0] + nx, m.start[1] + nz],
+    [m.end[0] + nx, m.end[1] + nz],
+    [m.end[0] - nx, m.end[1] - nz],
+    [m.start[0] - nx, m.start[1] - nz],
+  ];
+}
+
+/**
+ * Plan outline of a point component: its width × depth rectangle rotated by
+ * `rotation` (three.js rotation.y maps local +X to plan (cos, -sin) and local +Z
+ * to plan (sin, cos), i.e. a clockwise turn in the plan's x-right / z-down axes).
+ */
+export function componentQuad(c: ComponentEl): Vec2[] {
+  const cos = Math.cos(c.rotation);
+  const sin = Math.sin(c.rotation);
+  const hw = c.width / 2;
+  const hd = c.depth / 2;
+  const [x, z] = c.position;
+  const corner = (sx: number, sz: number): Vec2 => [
+    x + sx * hw * cos + sz * hd * sin,
+    z - sx * hw * sin + sz * hd * cos,
+  ];
+  return [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)];
+}
+
 /** Eave polygon of a roof (footprint offset by the overhang). */
 export function roofEaves(r: RoofEl): Vec2[] {
   return offsetPolygon(r.points, r.overhang);
@@ -70,8 +139,11 @@ export function levelBounds(
   for (const e of model.elements) {
     if (e.levelId !== levelId) continue;
     if (isColumn(e)) pts.push(...columnQuad(e));
+    else if (isMember(e)) pts.push(...memberQuad(e));
+    else if (isComponent(e)) pts.push(...componentQuad(e));
     else if (isSlab(e)) pts.push(...e.points);
     else if (isRoof(e)) pts.push(...roofEaves(e));
+    else if (isRoom(e)) pts.push(...e.points);
     else if (opts.includeServices && isRun(e)) pts.push(...e.points);
     else if (opts.includeServices && isDevice(e)) pts.push(devicePosition(model, e));
   }
@@ -108,7 +180,15 @@ export function verticalRange(model: BimModel): { min: number; max: number } {
     let lo = base;
     let hi = base;
     if (isWall(e) || isColumn(e)) hi = base + e.height;
-    else if (isSlab(e)) lo = base - e.thickness;
+    else if (isMember(e)) {
+      const crown = memberCrown(e);
+      const sag = Math.min(0, e.rise ?? 0);
+      lo = base + e.elevation + sag;
+      hi = base + e.elevation + crown + e.depth;
+    } else if (isComponent(e)) {
+      lo = base + e.elevation;
+      hi = base + e.elevation + e.height;
+    } else if (isSlab(e)) lo = base - e.thickness;
     else if (isRoof(e)) hi = base + e.rise;
     else continue;
     if (lo < min) min = lo;
@@ -126,6 +206,8 @@ export function allFootprintPoints(model: BimModel): Vec2[] {
     for (const e of model.elements) {
       if (e.levelId !== level.id) continue;
       if (isColumn(e)) pts.push(...columnQuad(e));
+      else if (isMember(e)) pts.push(...memberQuad(e));
+      else if (isComponent(e)) pts.push(...componentQuad(e));
       else if (isSlab(e)) pts.push(...e.points);
       else if (isRoof(e)) pts.push(...roofEaves(e));
       else if (isOpening(e)) {
@@ -136,11 +218,18 @@ export function allFootprintPoints(model: BimModel): Vec2[] {
   return pts;
 }
 
+/** Anything that gives the level a plan to print: fabric, or a named room region. */
 export function levelHasFabric(model: BimModel, levelId: string): boolean {
   return model.elements.some(
     (e) =>
       e.levelId === levelId &&
-      (isWall(e) || isColumn(e) || isSlab(e) || isRoof(e)),
+      (isWall(e) ||
+        isColumn(e) ||
+        isMember(e) ||
+        isComponent(e) ||
+        isSlab(e) ||
+        isRoof(e) ||
+        isRoom(e)),
   );
 }
 

@@ -1,7 +1,21 @@
 import type { BimModel, Vec2 } from "./types";
-import { computeMarks, isColumn, isOpening, isRoof, isSlab, isWall, wallTypeOf } from "./types";
 import {
+  computeMarks,
+  isColumn,
+  isComponent,
+  isMember,
+  isOpening,
+  isRoof,
+  isRoom,
+  isSlab,
+  isWall,
+  itemTypeOf,
+  wallTypeOf,
+} from "./types";
+import {
+  dist,
   layoutOpenings,
+  memberLength,
   openingBox,
   openingsByHost,
   offsetPolygon,
@@ -31,10 +45,15 @@ export interface ModelSummary {
   slabArea: number;
   slabVolume: number;
   columns: number;
+  members: number;
+  memberLength: number;
+  components: number;
   doors: number;
   windows: number;
   roofs: number;
   roofArea: number;
+  rooms: number;
+  roomArea: number;
 }
 
 /** Sloped surface area of a hip roof over `points` with eave overhang and rise. */
@@ -74,15 +93,22 @@ export function summarize(model: BimModel): ModelSummary {
   const wm = wallMetrics(model);
   const slabs = model.elements.filter(isSlab);
   const roofs = model.elements.filter(isRoof);
+  const rooms = model.elements.filter(isRoom);
+  const members = model.elements.filter(isMember);
   return {
     roofs: roofs.length,
     roofArea: roofs.reduce((a, r) => a + roofSurfaceArea(r.points, r.overhang, r.rise), 0),
+    rooms: rooms.length,
+    roomArea: rooms.reduce((a, r) => a + polygonArea(r.points), 0),
     walls: wm.length,
     wallArea: wm.reduce((a, r) => a + r.net, 0),
     wallVolume: wm.reduce((a, r) => a + r.volume, 0),
     slabArea: slabs.reduce((a, s) => a + polygonArea(s.points), 0),
     slabVolume: slabs.reduce((a, s) => a + polygonArea(s.points) * s.thickness, 0),
     columns: model.elements.filter(isColumn).length,
+    members: members.length,
+    memberLength: members.reduce((a, m) => a + memberLength(m), 0),
+    components: model.elements.filter(isComponent).length,
     doors: model.elements.filter((e) => e.type === "door").length,
     windows: model.elements.filter((e) => e.type === "window").length,
   };
@@ -147,10 +173,11 @@ export function buildSchedules(model: BimModel): ScheduleTable[] {
   tables.push({
     id: "columns",
     title: "Column schedule",
-    headers: ["Mark", "Level", "Size (m)", "Height (m)", "Volume (m³)"],
+    headers: ["Mark", "Level", "Type", "Size (m)", "Height (m)", "Volume (m³)"],
     rows: cols.map((c) => [
       marks.get(c.id) ?? "",
       levelName.get(c.levelId) ?? "–",
+      c.typeId ? itemTypeOf(c, "pillar").name : "–",
       `${f(c.width)} × ${f(c.depth)}`,
       f(c.height),
       f(c.width * c.depth * c.height, 3),
@@ -160,8 +187,53 @@ export function buildSchedules(model: BimModel): ScheduleTable[] {
       "",
       "",
       "",
+      "",
       f(cols.reduce((a, c) => a + c.width * c.depth * c.height, 0), 3),
     ],
+  });
+
+  const members = model.elements.filter(isMember);
+  tables.push({
+    id: "members",
+    title: "Beam & member schedule",
+    headers: ["Mark", "Level", "Type", "Span (m)", "Length (m)", "Section (m)", "Rise (m)", "Soffit (m)"],
+    rows: members.map((m) => [
+      marks.get(m.id) ?? "",
+      levelName.get(m.levelId) ?? "–",
+      itemTypeOf(m, "beam").name,
+      f(dist(m.start, m.end)),
+      f(memberLength(m)),
+      `${f(m.width)} × ${f(m.depth)}`,
+      f(m.rise ?? 0),
+      f(m.elevation),
+    ]),
+    footer: [
+      `${members.length} members`,
+      "",
+      "",
+      f(members.reduce((a, m) => a + dist(m.start, m.end), 0)),
+      f(members.reduce((a, m) => a + memberLength(m), 0)),
+      "",
+      "",
+      "",
+    ],
+  });
+
+  const joints = model.elements.filter(isComponent);
+  tables.push({
+    id: "components",
+    title: "Joint & component schedule",
+    headers: ["Mark", "Level", "Type", "Plan (m)", "Height (m)", "Base (m)", "Rotation (°)"],
+    rows: joints.map((j) => [
+      marks.get(j.id) ?? "",
+      levelName.get(j.levelId) ?? "–",
+      itemTypeOf(j, "joint").name,
+      `${f(j.width)} × ${f(j.depth)}`,
+      f(j.height),
+      f(j.elevation),
+      String(Math.round(((j.rotation * 180) / Math.PI) % 360)),
+    ]),
+    footer: [`${joints.length} components`, "", "", "", "", "", ""],
   });
 
   const slabs = model.elements.filter(isSlab);
@@ -206,6 +278,27 @@ export function buildSchedules(model: BimModel): ScheduleTable[] {
       f(roofs.reduce((a, r) => a + polygonArea(r.points), 0)),
       "",
       f(roofs.reduce((a, r) => a + roofSurfaceArea(r.points, r.overhang, r.rise), 0)),
+      "",
+    ],
+  });
+
+  const rooms = model.elements.filter(isRoom);
+  tables.push({
+    id: "rooms",
+    title: "Room schedule",
+    headers: ["Mark", "Name", "Level", "Area (m²)", "Perimeter (m)"],
+    rows: rooms.map((r) => [
+      marks.get(r.id) ?? "",
+      r.name,
+      levelName.get(r.levelId) ?? "–",
+      f(polygonArea(r.points)),
+      f(polygonPerimeter(r.points)),
+    ]),
+    footer: [
+      `${rooms.length} rooms`,
+      "",
+      "",
+      f(rooms.reduce((a, r) => a + polygonArea(r.points), 0)),
       "",
     ],
   });

@@ -24,6 +24,54 @@ export function wallVector(w: WallEl) {
   return { dx, dz, len, ux: len > 1e-9 ? dx / len : 1, uz: len > 1e-9 ? dz / len : 0 };
 }
 
+// ---- members (beams / arches)
+
+/** Below this rise (m) a member is built straight; avoids flicker on dragged beams. */
+export const MEMBER_ARC_MIN_RISE = 0.02;
+
+/** The circular arc of an arched member: chord, radius and half sweep angle. */
+export interface MemberArc {
+  /** Plan length of the chord between the two ends. */
+  chord: number;
+  /** Circle radius in the vertical plane through the chord. */
+  radius: number;
+  /** Half the swept angle (radius → end), radians. */
+  halfAngle: number;
+  /** Signed rise of the crown above the chord, m (negative = sagging). */
+  rise: number;
+}
+
+/**
+ * The circle through both member ends whose crown sits `rise` above the chord
+ * midpoint. Null for a straight member (no rise, or below `MEMBER_ARC_MIN_RISE`).
+ *
+ * A rise larger than half the chord would need more than a semicircle, which the
+ * single-arc builder cannot represent; it is clamped to a semicircle here and the
+ * edit layer rejects it up front with a message.
+ */
+export function memberArc(start: Vec2, end: Vec2, rise: number | undefined): MemberArc | null {
+  const chord = dist(start, end);
+  if (chord < 0.02) return null;
+  const signed = typeof rise === "number" && Number.isFinite(rise) ? rise : 0;
+  const magnitude = Math.min(Math.abs(signed), chord / 2);
+  if (magnitude < MEMBER_ARC_MIN_RISE) return null;
+  const radius = (chord * chord / 4 + magnitude * magnitude) / (2 * magnitude);
+  const halfAngle = Math.asin(Math.min(1, chord / (2 * radius)));
+  return { chord, radius, halfAngle, rise: signed < 0 ? -magnitude : magnitude };
+}
+
+/** True length of a member along its axis: the chord when straight, the arc when arched. */
+export function memberLength(m: { start: Vec2; end: Vec2; rise?: number }): number {
+  const arc = memberArc(m.start, m.end, m.rise);
+  if (!arc) return dist(m.start, m.end);
+  return 2 * arc.radius * arc.halfAngle;
+}
+
+/** Highest point of a member above its soffit: 0 when straight, `rise` when arched. */
+export function memberCrown(m: { rise?: number }): number {
+  return Math.max(0, m.rise ?? 0);
+}
+
 /**
  * Wall joins: when another wall meets this wall's end at an angle, extend the
  * wall by half of the other wall's thickness so the corner is closed.

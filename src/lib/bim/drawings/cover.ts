@@ -35,7 +35,11 @@ export function sheetMix(rows: IndexRow[]): string {
 }
 
 function summaryOne(s: ReturnType<typeof summarize>): string {
-  return `${s.walls} walls · ${s.columns} columns · ${s.doors} doors · ${s.windows} windows`;
+  const parts = [`${s.walls} walls`, `${s.columns} columns`];
+  if (s.members) parts.push(`${s.members} beams`);
+  if (s.components) parts.push(`${s.components} joints`);
+  parts.push(`${s.doors} doors`, `${s.windows} windows`);
+  return parts.join(" · ");
 }
 
 function summaryTwo(s: ReturnType<typeof summarize>): string {
@@ -102,6 +106,8 @@ export function coverPrims(
   meta: SheetMeta,
   rows: IndexRow[],
   region: Region = DRAW_AREA,
+  /** Stated building-regulations basis, printed under the issue information. */
+  basis?: string,
 ): Prim[] {
   const out: Prim[] = [];
   const x0 = region.x + 6;
@@ -139,6 +145,12 @@ export function coverPrims(
   for (const l of noteLines) {
     out.push(text([x0, y], l, { size: 2.2, role: "dim" }));
     y += 3.4;
+  }
+  if (basis) {
+    for (const l of wrapText(`Building regulations · ${basis}`, colW, 2, 2)) {
+      out.push(text([x0, y], l, { size: 2, role: "muted" }));
+      y += 3.2;
+    }
   }
 
   // ---- key plan (pale ground-floor plan)

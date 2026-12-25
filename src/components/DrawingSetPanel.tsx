@@ -6,6 +6,7 @@ import type { BimModel } from "@/lib/bim/types";
 import { buildSheetSet } from "@/lib/bim/drawings";
 import { sheetSvg, setToDxf, setToHtml } from "@/lib/bim/drawings/svg";
 import { META_KEYS, type SheetMeta } from "@/lib/bim/drawings/types";
+import type { RegionCode } from "@/lib/code/jurisdictions";
 import { downloadText } from "@/lib/download";
 
 /**
@@ -21,6 +22,8 @@ interface Props {
   projectName: string;
   initialMeta: Partial<SheetMeta> | null;
   activeLevelId: string;
+  /** Building-regulations region; printed on the cover as the stated basis. */
+  region: RegionCode;
   onMetaChange: (meta: Partial<SheetMeta>) => void;
   onClose: () => void;
 }
@@ -53,6 +56,7 @@ export default function DrawingSetPanel({
   projectName,
   initialMeta,
   activeLevelId,
+  region,
   onMetaChange,
   onClose,
 }: Props) {
@@ -60,8 +64,13 @@ export default function DrawingSetPanel({
   const [picked, setPicked] = useState<string | null>(null);
 
   const set = useMemo(
-    () => buildSheetSet(model, { ...meta, projectName: projectName.trim() || "Untitled project" }),
-    [model, meta, projectName],
+    () =>
+      buildSheetSet(
+        model,
+        { ...meta, projectName: projectName.trim() || "Untitled project" },
+        { region },
+      ),
+    [model, meta, projectName, region],
   );
 
   // Open on the plan for the level being edited; the cover is one click away.

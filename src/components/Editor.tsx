@@ -4,16 +4,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AppWindow,
+  Armchair,
   ArrowLeft,
   BrickWall,
   Check,
   DoorOpen,
   Download,
+  EyeOff,
   FileText,
+  Frame,
   Home,
+  Layers,
   LayoutGrid,
   ListTree,
   Loader2,
+  MapPin,
   Maximize,
   MousePointer2,
   Box as CubeIcon,
@@ -22,10 +27,13 @@ import {
   Plug,
   RectangleVertical,
   Redo2,
+  Ruler,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Square,
   Table2,
+  Tag,
   TriangleAlert,
   Undo2,
   Waypoints,
@@ -34,7 +42,10 @@ import Viewport from "./Viewport";
 import AiPanel from "./AiPanel";
 import PropertiesPanel from "./PropertiesPanel";
 import ProjectPanel from "./ProjectPanel";
+import SystemsPanel from "./SystemsPanel";
+import MiniMap from "./MiniMap";
 import SchedulePanel from "./SchedulePanel";
+import ChecksPanel from "./ChecksPanel";
 import DrawingSetPanel from "./DrawingSetPanel";
 import HelpPanel from "./HelpPanel";
 import { NumberField, Segmented, SelectField, Toggle } from "./ui";
@@ -42,9 +53,14 @@ import type { BimEngine, EngineCallbacks, EngineState } from "@/lib/bim/engine";
 import type {
   BimElement,
   BimModel,
+  CameraView,
   Discipline,
+  ItemCategory,
   Level,
   LevelMode,
+  SectionAxis,
+  SectionCut,
+  ServiceSystem,
   ToolId,
   ToolOptions,
   Vec2,
@@ -61,14 +77,20 @@ import {
   isDevice,
   isOpening,
   isWall,
+  itemTypesOf,
+  nextRoomName,
   runTypesOf,
   systemDef,
   systemOf,
 } from "@/lib/bim/types";
-import { dist, findElement, removeElement } from "@/lib/bim/rules";
+import type { SavedViewpoint } from "@/lib/bim/viewpoints";
+import { modelBounds } from "@/lib/bim/drawings/footprint";
+import { MEMBER_ARC_MIN_RISE, dist, findElement, removeElement } from "@/lib/bim/rules";
 import { uid } from "@/lib/bim/id";
 import { modelToIfc } from "@/lib/bim/ifc";
 import type { SheetMeta } from "@/lib/bim/drawings/types";
+import type { ProjectBrief } from "@/lib/bim/brief";
+import { DEFAULT_REGION, type RegionCode } from "@/lib/code/jurisdictions";
 import { downloadText } from "@/lib/download";
 
 type SaveState = "saved" | "pending" | "saving" | "error";
@@ -77,32 +99,49 @@ const TOOLS: { id: ToolId; label: string; key: string; icon: typeof BrickWall }[
   { id: "select", label: "Select", key: "V", icon: MousePointer2 },
   { id: "wall", label: "Wall", key: "W", icon: BrickWall },
   { id: "column", label: "Column", key: "C", icon: RectangleVertical },
+  { id: "item", label: "Item", key: "I", icon: Frame },
   { id: "slab", label: "Floor", key: "F", icon: Square },
   { id: "roof", label: "Roof", key: "R", icon: Home },
+  { id: "room", label: "Room", key: "O", icon: Armchair },
   { id: "door", label: "Door", key: "D", icon: DoorOpen },
   { id: "window", label: "Window", key: "N", icon: AppWindow },
   { id: "run", label: "Run", key: "P", icon: Waypoints },
   { id: "device", label: "Device", key: "E", icon: Plug },
+  { id: "measure", label: "Measure", key: "M", icon: Ruler },
 ];
 
-type SideTab = "properties" | "project" | "assistant";
+/** Construction-item catalogue, grouped so the tool bars list one category at a time. */
+const PILLAR_TYPES = itemTypesOf("pillar");
+const ITEM_POOLS: Record<"beam" | "joint", ReturnType<typeof itemTypesOf>> = {
+  beam: itemTypesOf("beam"),
+  joint: itemTypesOf("joint"),
+};
+
+type SideTab = "properties" | "project" | "systems" | "assistant";
 
 const SIDE_TABS: { id: SideTab; label: string; icon: typeof SlidersHorizontal }[] = [
   { id: "properties", label: "Properties", icon: SlidersHorizontal },
   { id: "project", label: "Project", icon: ListTree },
+  { id: "systems", label: "Systems", icon: Layers },
   { id: "assistant", label: "Assistant", icon: Sparkles },
 ];
 
 const TOOL_HINT: Record<ToolId, string> = {
-  select: "Click an element to select it · drag to orbit · right-drag to pan · scroll to zoom",
+  select:
+    "Click an element to select it · right-click for actions · drag to orbit · right-drag to pan · scroll to zoom",
   wall: "Click to start a wall, click again to continue the chain · Shift = orthogonal · Esc = finish",
   column: "Click to place a column",
+  item: "Beams: click the start and end points (a Rise arcs the member) · Joints: click to place the plate or bracket",
   slab: "Click the floor corners · click the first corner or press Enter to close",
   roof: "Click the roof footprint corners · click the first corner or press Enter to close",
+  room: "Click the room corners · click the first corner or press Enter to close · name it in Properties",
   door: "Hover a wall and click to insert a door",
   window: "Hover a wall and click to insert a window",
   run: "Click points along the route at the run elevation · Shift = orthogonal · Enter or click the last point = finish · Esc = cancel",
   device: "Hover a wall and click for wall-hosted devices · free-standing devices place at the clicked point",
+  measure:
+    "Click points to measure on the active level plane · snaps to endpoints and the grid · Esc clears the tape",
+  section: "Hover a surface and click to cut along its face · Esc returns to Select",
 };
 
 interface Props {
@@ -111,9 +150,23 @@ interface Props {
   initialModel: BimModel;
   /** Issue information for the drawing set (revision, status, author …), stored with the project. */
   initialMeta?: Partial<SheetMeta> | null;
+  /** Building-regulations region stored on the project; defaults when the project has none. */
+  initialRegion?: RegionCode | null;
+  /** The brief the project was created from; absent on a blank canvas. */
+  initialBrief?: ProjectBrief | null;
+  /** Saved viewpoints stored with the project. */
+  initialViewpoints?: SavedViewpoint[];
 }
 
-export default function Editor({ projectId, initialName, initialModel, initialMeta }: Props) {
+export default function Editor({
+  projectId,
+  initialName,
+  initialModel,
+  initialMeta,
+  initialRegion,
+  initialBrief,
+  initialViewpoints,
+}: Props) {
   // ------------------------------------------------------------------ model + history
   const [model, setModel] = useState<BimModel>(initialModel);
   const modelRef = useRef<BimModel>(initialModel);
@@ -133,6 +186,15 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
   /** Drawing-set issue information (revision, status, author …); null until stored or edited. */
   const [sheetMeta, setSheetMeta] = useState<Partial<SheetMeta> | null>(initialMeta ?? null);
   const sheetMetaRef = useRef<Partial<SheetMeta> | null>(initialMeta ?? null);
+  /** Building-regulations region the project is checked against; saved with the metadata. */
+  const [region, setRegion] = useState<RegionCode>(initialRegion ?? DEFAULT_REGION);
+  const regionRef = useRef<RegionCode>(initialRegion ?? DEFAULT_REGION);
+  /** Project brief (what the client asked for); saved with the metadata, null when none. */
+  const [brief, setBrief] = useState<ProjectBrief | null>(initialBrief ?? null);
+  const briefRef = useRef<ProjectBrief | null>(initialBrief ?? null);
+  /** Saved viewpoints (camera + view state); stored with the metadata like the region. */
+  const [viewpoints, setViewpoints] = useState<SavedViewpoint[]>(initialViewpoints ?? []);
+  const viewpointsRef = useRef<SavedViewpoint[]>(initialViewpoints ?? []);
 
   const commit = useCallback((next: BimModel) => {
     modelRef.current = next;
@@ -194,6 +256,30 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
     setSaveState("pending");
   }, []);
 
+  /** Region edited in the Project tab; saved with the metadata like any other change. */
+  const changeRegion = useCallback((next: RegionCode) => {
+    regionRef.current = next;
+    setRegion(next);
+    version.current += 1;
+    setSaveState("pending");
+  }, []);
+
+  /** The brief edited in the Project tab; saved with the metadata like any other change. */
+  const changeBrief = useCallback((next: ProjectBrief | null) => {
+    briefRef.current = next;
+    setBrief(next);
+    version.current += 1;
+    setSaveState("pending");
+  }, []);
+
+  /** Viewpoints edited in the Project tab; saved with the metadata like any other change. */
+  const changeViewpoints = useCallback((next: SavedViewpoint[]) => {
+    viewpointsRef.current = next;
+    setViewpoints(next);
+    version.current += 1;
+    setSaveState("pending");
+  }, []);
+
   // ------------------------------------------------------------------ autosave
   const firstRun = useRef(true);
   useEffect(() => {
@@ -208,7 +294,11 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
         const res = await fetch(`/api/projects/${projectId}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, model, meta: sheetMeta }),
+          body: JSON.stringify({
+            name,
+            model,
+            meta: { ...(sheetMeta ?? {}), region, viewpoints, ...(brief ? { brief } : {}) },
+          }),
         });
         if (!res.ok) throw new Error("save failed");
         savedVersion.current = Math.max(savedVersion.current, sent);
@@ -219,7 +309,7 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
       }
     }, 900);
     return () => clearTimeout(timer);
-  }, [model, name, projectId, sheetMeta]);
+  }, [model, name, projectId, sheetMeta, region, viewpoints, brief]);
 
   // Flush unsaved edits if the editor is closed (e.g. navigating back to the project list).
   useEffect(() => {
@@ -229,7 +319,16 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
         method: "PUT",
         keepalive: true,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: nameRef.current, model: modelRef.current, meta: sheetMetaRef.current }),
+        body: JSON.stringify({
+          name: nameRef.current,
+          model: modelRef.current,
+          meta: {
+            ...(sheetMetaRef.current ?? {}),
+            region: regionRef.current,
+            viewpoints: viewpointsRef.current,
+            ...(briefRef.current ? { brief: briefRef.current } : {}),
+          },
+        }),
       }).catch(() => {});
     };
   }, [projectId]);
@@ -257,13 +356,41 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
   /** The right-hand panel can be collapsed to a slim rail to give the model the whole width. */
   const [panelOpen, setPanelOpen] = useState(true);
   const [showSchedule, setShowSchedule] = useState(false);
+  const [showChecks, setShowChecks] = useState(false);
   const [cutEnabled, setCutEnabled] = useState(false);
   const [cutAbs, setCutAbs] = useState(1.5);
+  /** User-defined section cuts (view state, saved in viewpoints). */
+  const [sections, setSections] = useState<SectionCut[]>([]);
+  /** Elements hidden individually from the context menu. */
+  const [hiddenIds, setHiddenIds] = useState<string[]>([]);
+  /** Camera snapshot handed to the engine when a saved viewpoint is restored. */
+  const [restoreView, setRestoreView] = useState<{ nonce: number; view: CameraView } | null>(null);
+  /** Right-click context menu: the picked element (or null on empty space) and cursor position. */
+  const [contextMenu, setContextMenu] = useState<{
+    id: string | null;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [showMiniMap, setShowMiniMap] = useState(true);
+  /** Room name labels in the viewport (editor-local, like showMiniMap). */
+  const [showLabels, setShowLabels] = useState(true);
+  /** A freshly drawn room whose name field should grab focus once. */
+  const [nameFocusId, setNameFocusId] = useState<string | null>(null);
   const [snap, setSnap] = useState(true);
   const [grid, setGrid] = useState(0.25);
   const [wallTypeId, setWallTypeId] = useState(WALL_TYPES[0].id);
   const [wallHeight, setWallHeight] = useState(3);
-  const [column, setColumn] = useState({ w: 0.3, d: 0.3, h: 3 });
+  const [column, setColumn] = useState(() => {
+    const t = PILLAR_TYPES[0];
+    return { w: t.width, d: t.depth, h: t.defaultHeight || 2.8 };
+  });
+  /** Pillar catalogue entry used by the column tool – the item is the column's type. */
+  const [columnTypeId, setColumnTypeId] = useState(PILLAR_TYPES[0].id);
+  /** Item tool: beams sweep between two clicks, joints are point items. */
+  const [itemCategory, setItemCategory] = useState<"beam" | "joint">("beam");
+  const [itemTypeId, setItemTypeId] = useState(ITEM_POOLS.beam[0].id);
+  const [itemElevOverride, setItemElevOverride] = useState<number | null>(null);
+  const [itemRiseOverride, setItemRiseOverride] = useState<number | null>(null);
   const [slabThickness, setSlabThickness] = useState(0.2);
   const [roofRise, setRoofRise] = useState(2.4);
   const [roofOverhang, setRoofOverhang] = useState(0.45);
@@ -281,6 +408,7 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
 
   const engineRef = useRef<BimEngine | null>(null);
   const statusRef = useRef<HTMLDivElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const onEngine = useCallback((e: BimEngine | null) => {
     engineRef.current = e;
   }, []);
@@ -318,6 +446,13 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
   const runFallPct = runFallOverride ?? runType.defaultFall;
   const runSlope = -runFallPct / 100;
   const deviceElevation = deviceMountOverride ?? deviceType.mount;
+  // Catalogue items act as types: the placed element keeps its own dimensions,
+  // the item supplies the section shape, material and colour.
+  const pillarType = PILLAR_TYPES.find((t) => t.id === columnTypeId) ?? PILLAR_TYPES[0];
+  const itemTypePool = ITEM_POOLS[itemCategory];
+  const itemType = itemTypePool.find((t) => t.id === itemTypeId) ?? itemTypePool[0];
+  const itemElevation = itemElevOverride ?? itemType.defaultElevation;
+  const itemRise = itemRiseOverride ?? 0;
 
   const chooseRunType = useCallback((id: string) => {
     setRunTypeId(id);
@@ -328,6 +463,27 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
   const chooseDeviceType = useCallback((id: string) => {
     setDeviceTypeId(id);
     setDeviceMountOverride(null);
+  }, []);
+
+  /** A new pillar type resets W/D/H to its catalogue defaults; the fields still edit the instance. */
+  const choosePillarType = useCallback((id: string) => {
+    const t = PILLAR_TYPES.find((x) => x.id === id) ?? PILLAR_TYPES[0];
+    setColumnTypeId(t.id);
+    setColumn({ w: t.width, d: t.depth, h: t.defaultHeight || 2.8 });
+  }, []);
+
+  const chooseItemCategory = useCallback((category: ItemCategory) => {
+    if (category === "pillar") return;
+    setItemCategory(category);
+    setItemTypeId(ITEM_POOLS[category][0].id);
+    setItemElevOverride(null);
+    setItemRiseOverride(null);
+  }, []);
+
+  const chooseItemType = useCallback((id: string) => {
+    setItemTypeId(id);
+    setItemElevOverride(null);
+    setItemRiseOverride(null);
   }, []);
 
   const options: ToolOptions = useMemo(
@@ -345,6 +501,9 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
       runSlope,
       deviceTypeId: deviceType.id,
       deviceElevation,
+      itemTypeId: itemType.id,
+      itemElevation,
+      itemRise,
       snap,
       grid,
     }),
@@ -360,6 +519,9 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
       runSlope,
       deviceType,
       deviceElevation,
+      itemType,
+      itemElevation,
+      itemRise,
       snap,
       grid,
     ],
@@ -379,8 +541,26 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
       levelMode,
       cutHeight,
       discipline,
+      sections,
+      hiddenIds,
+      showLabels,
+      restoreView,
     }),
-    [model, activeLevel.id, selectedId, tool, options, viewMode, levelMode, cutHeight, discipline],
+    [
+      model,
+      activeLevel.id,
+      selectedId,
+      tool,
+      options,
+      viewMode,
+      levelMode,
+      cutHeight,
+      discipline,
+      sections,
+      hiddenIds,
+      showLabels,
+      restoreView,
+    ],
   );
 
   // ------------------------------------------------------------------ model edits
@@ -440,6 +620,7 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
   const deleteSelected = useCallback(() => {
     if (!selectedId) return;
     mutate((m) => removeElement(m, selectedId));
+    setHiddenIds((cur) => cur.filter((h) => h !== selectedId));
     setSelectedChoice(null);
   }, [mutate, selectedId]);
 
@@ -496,10 +677,162 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
     // Make sure the element is not hidden by the current discipline lens.
     const sys = systemOf(el);
     setDiscipline((d) => (d === "all" || d === sys ? d : sys === "architecture" ? "all" : sys));
+    // …or hidden individually from the context menu.
+    setHiddenIds((cur) => (cur.includes(id) ? cur.filter((h) => h !== id) : cur));
     setSelectedChoice(id);
     setTab("properties");
     setPanelOpen(true);
   }, []);
+
+  // ------------------------------------------------------------------ sections, context menu, viewpoints
+
+  const addSection = useCallback(
+    (axis: SectionAxis) => {
+      const bounds = modelBounds(modelRef.current);
+      const elevation =
+        modelRef.current.levels.find((l) => l.id === activeLevelId)?.elevation ?? 0;
+      const offset =
+        axis === "x"
+          ? (bounds.x0 + bounds.x1) / 2
+          : axis === "z"
+            ? (bounds.z0 + bounds.z1) / 2
+            : elevation + 1.2;
+      setSections((cur) => [
+        ...cur,
+        {
+          id: uid("sec-"),
+          axis,
+          offset: Number(offset.toFixed(2)),
+          // Horizontal cuts keep the plan below; vertical cuts start from the camera side.
+          flip: axis !== "y",
+        },
+      ]);
+    },
+    [activeLevelId],
+  );
+
+  const updateSection = useCallback((cut: SectionCut) => {
+    setSections((cur) => cur.map((s) => (s.id === cut.id ? cut : s)));
+  }, []);
+
+  const removeSection = useCallback((id: string) => {
+    setSections((cur) => cur.filter((s) => s.id !== id));
+  }, []);
+
+  const toggleFaceCut = useCallback(() => {
+    selectTool(tool === "section" ? "select" : "section");
+  }, [tool, selectTool]);
+
+  /** Systems explorer: frame a discipline on the active level (and show it). */
+  const focusSystem = useCallback((ids: string[], system: ServiceSystem) => {
+    setTool("select");
+    setDiscipline(system);
+    engineRef.current?.fit(ids);
+  }, []);
+
+  const menuHide = useCallback(
+    (id: string) => {
+      setHiddenIds((cur) => (cur.includes(id) ? cur : [...cur, id]));
+      if (selectedChoice === id) setSelectedChoice(null);
+      setContextMenu(null);
+    },
+    [selectedChoice],
+  );
+
+  const menuIsolate = useCallback((id: string) => {
+    const el = findElement(modelRef.current, id);
+    if (el) {
+      const sys = systemOf(el);
+      setDiscipline(sys);
+    }
+    setContextMenu(null);
+  }, []);
+
+  const menuFocus = useCallback((id: string) => {
+    selectFromBrowser(id);
+    setContextMenu(null);
+    engineRef.current?.fit([id]);
+  }, [selectFromBrowser]);
+
+  // ------------------------------------------------------------------ viewpoints
+
+  const saveViewpoint = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const viewpoint: SavedViewpoint = {
+      id: uid("vp-"),
+      name: `View ${viewpointsRef.current.length + 1}`,
+      createdAt: new Date().toISOString(),
+      camera: engine.cameraView(),
+      activeLevelId,
+      levelMode,
+      discipline,
+      cutEnabled,
+      cutAbs,
+      sections,
+      hiddenIds,
+      selectedId,
+    };
+    changeViewpoints([...viewpointsRef.current, viewpoint]);
+  }, [
+    activeLevelId,
+    levelMode,
+    discipline,
+    cutEnabled,
+    cutAbs,
+    sections,
+    hiddenIds,
+    selectedId,
+    changeViewpoints,
+  ]);
+
+  const loadViewpoint = useCallback((vp: SavedViewpoint) => {
+    const current = modelRef.current;
+    setTool("select");
+    setViewMode(vp.camera.mode);
+    setLevelMode(vp.levelMode);
+    setDiscipline(vp.discipline);
+    setCutEnabled(vp.cutEnabled);
+    setCutAbs(vp.cutAbs);
+    setSections(vp.sections);
+    setHiddenIds(vp.hiddenIds);
+    if (current.levels.some((l) => l.id === vp.activeLevelId)) setActiveLevelChoice(vp.activeLevelId);
+    setSelectedChoice(vp.selectedId && findElement(current, vp.selectedId) ? vp.selectedId : null);
+    // A fresh nonce asks the engine to restore the saved camera once.
+    setRestoreView({ nonce: Date.now() + Math.floor(Math.random() * 1000), view: vp.camera });
+    setContextMenu(null);
+  }, []);
+
+  const renameViewpoint = useCallback(
+    (id: string, name: string) => {
+      changeViewpoints(viewpointsRef.current.map((v) => (v.id === id ? { ...v, name } : v)));
+    },
+    [changeViewpoints],
+  );
+
+  const deleteViewpoint = useCallback(
+    (id: string) => {
+      changeViewpoints(viewpointsRef.current.filter((v) => v.id !== id));
+    },
+    [changeViewpoints],
+  );
+
+  /** Close the context menu on any pointer press outside it. */
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onDown = (e: PointerEvent) => {
+      if (
+        contextMenuRef.current &&
+        e.target instanceof Node &&
+        contextMenuRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      setContextMenu(null);
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    return () => window.removeEventListener("pointerdown", onDown, true);
+  }, [contextMenu]);
 
   /** Tabs double as show/hide buttons: clicking the open tab collapses the panel. */
   const toggleTab = useCallback(
@@ -518,6 +851,9 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
     setTab(t);
     setPanelOpen(true);
   }, []);
+
+  /** The new room's name field has taken focus; do not steal it again. */
+  const clearNameFocus = useCallback(() => setNameFocusId(null), []);
 
   /** AI change sets arrive as a complete next model, so they become one undo step. */
   const applyAiModel = useCallback(
@@ -559,28 +895,81 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
         id: uid("c-"),
         type: "column",
         levelId: activeLevel.id,
+        typeId: pillarType.id,
         position,
         width: column.w,
         depth: column.d,
         height: column.h,
       }),
-    onAddSlab: (points) =>
-      tool === "roof"
-        ? addElement({
-            id: uid("r-"),
-            type: "roof",
-            levelId: activeLevel.id,
-            points,
-            rise: roofRise,
-            overhang: roofOverhang,
-          })
-        : addElement({
-            id: uid("s-"),
-            type: "slab",
-            levelId: activeLevel.id,
-            points,
-            thickness: slabThickness,
-          }),
+    onAddMember: (start, end) => {
+      const span = dist(start, end);
+      // An arch tops out at a half-circle; the ghost clamps the same way, so the
+      // placed member matches the preview.
+      const want = itemCategory === "beam" ? itemRise : 0;
+      const rise = Math.sign(want) * Math.min(Math.abs(want), span / 2);
+      addElement({
+        id: uid("bm-"),
+        type: "member",
+        levelId: activeLevel.id,
+        typeId: itemType.id,
+        start,
+        end,
+        width: itemType.width,
+        depth: itemType.depth,
+        elevation: itemElevation,
+        ...(Math.abs(rise) >= MEMBER_ARC_MIN_RISE ? { rise } : {}),
+      });
+    },
+    onAddComponent: (position) =>
+      addElement({
+        id: uid("j-"),
+        type: "component",
+        levelId: activeLevel.id,
+        typeId: itemType.id,
+        position,
+        rotation: 0,
+        elevation: itemElevation,
+        width: itemType.width,
+        depth: itemType.depth,
+        height: itemType.defaultHeight,
+      }),
+    onAddSlab: (points) => {
+      if (tool === "roof") {
+        addElement({
+          id: uid("r-"),
+          type: "roof",
+          levelId: activeLevel.id,
+          points,
+          rise: roofRise,
+          overhang: roofOverhang,
+        });
+        return;
+      }
+      if (tool === "room") {
+        // A room is a named region: select it and put the cursor in the name
+        // field so it can be called "Lounge" while the sketch is still fresh.
+        const id = uid("rm-");
+        addElement({
+          id,
+          type: "room",
+          levelId: activeLevel.id,
+          name: nextRoomName(modelRef.current),
+          points,
+        });
+        setSelectedChoice(id);
+        setTab("properties");
+        setPanelOpen(true);
+        setNameFocusId(id);
+        return;
+      }
+      addElement({
+        id: uid("s-"),
+        type: "slab",
+        levelId: activeLevel.id,
+        points,
+        thickness: slabThickness,
+      });
+    },
     onAddOpening: (hostId, offset) => {
       const host = findElement(modelRef.current, hostId);
       if (!host) return;
@@ -622,6 +1011,11 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
     onStatus: (text) => {
       if (statusRef.current) statusRef.current.textContent = text;
     },
+    onContextMenu: (id, x, y) => setContextMenu({ id, x, y }),
+    onAddSection: (cut) => {
+      setSections((cur) => [...cur, cut]);
+      setTool("select");
+    },
   };
 
   // ------------------------------------------------------------------ help
@@ -629,6 +1023,7 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
   const defaultHelpSection = () => {
     if (showSheet) return "sheets";
     if (showSchedule) return "schedules";
+    if (showChecks) return "checks";
     if (tool !== "select") return "tools";
     if (tab === "assistant") return "ai";
     if (selectedId) return "properties";
@@ -639,7 +1034,9 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
     ? "You are looking at the issued drawing set"
     : showSchedule
       ? "The schedules panel is open"
-      : tool !== "select"
+      : showChecks
+        ? "The building regulations checks panel is open"
+        : tool !== "select"
         ? `The ${TOOLS.find((t) => t.id === tool)?.label ?? tool} tool is selected`
         : tab === "assistant"
           ? "The Assistant tab is open"
@@ -678,7 +1075,11 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
       }
       if (mod || e.altKey) return;
       if (e.key === "Escape") {
-        // unwind one layer at a time: help, then panels, then drawing, then tool
+        // unwind one layer at a time: menu, help, then panels, then drawing, then tool
+        if (contextMenu) {
+          setContextMenu(null);
+          return;
+        }
         if (showHelp) {
           setShowHelp(false);
           return;
@@ -689,6 +1090,10 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
         }
         if (showSchedule) {
           setShowSchedule(false);
+          return;
+        }
+        if (showChecks) {
+          setShowChecks(false);
           return;
         }
         if (engineRef.current?.isDrawing()) engineRef.current.cancelDrawing();
@@ -702,7 +1107,7 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
         return;
       }
       // a panel is in front of the model: no tool keys, no deleting behind it
-      if (showSheet || showSchedule) return;
+      if (showSheet || showSchedule || showChecks) return;
       if (e.key === "Enter") {
         engineRef.current?.finishDrawing();
         return;
@@ -723,6 +1128,10 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
   }, []);
 
   // ------------------------------------------------------------------ render
+  const menuTargetId = contextMenu?.id ?? null;
+  const menuElement = menuTargetId ? findElement(model, menuTargetId) : null;
+  const menuSystem = menuElement ? systemOf(menuElement) : null;
+
   return (
     <div className="flex h-screen flex-col bg-slate-100 text-slate-800">
       <header className="flex h-12 shrink-0 items-center gap-3 border-b border-slate-200 bg-white px-3">
@@ -763,6 +1172,32 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
           >
             <Maximize size={16} />
           </button>
+          <button
+            type="button"
+            title={showMiniMap ? "Hide the storey map" : "Show the storey map"}
+            aria-pressed={showMiniMap}
+            onClick={() => setShowMiniMap((v) => !v)}
+            className={`rounded-md p-1.5 transition ${
+              showMiniMap
+                ? "bg-blue-50 text-blue-600 hover:bg-blue-100"
+                : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+            }`}
+          >
+            <MapPin size={16} />
+          </button>
+          <button
+            type="button"
+            title={showLabels ? "Hide room labels" : "Show room labels"}
+            aria-pressed={showLabels}
+            onClick={() => setShowLabels((v) => !v)}
+            className={`rounded-md p-1.5 transition ${
+              showLabels
+                ? "bg-blue-50 text-blue-600 hover:bg-blue-100"
+                : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+            }`}
+          >
+            <Tag size={16} />
+          </button>
         </div>
 
         <div className="flex items-center gap-1">
@@ -800,7 +1235,10 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
             onClick={() => {
               const next = !showSheet;
               setShowSheet(next);
-              if (next) setShowSchedule(false); // never stack two panels
+              if (next) {
+                setShowSchedule(false); // never stack two panels
+                setShowChecks(false);
+              }
             }}
             className={`flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
               showSheet ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200"
@@ -821,7 +1259,10 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
             onClick={() => {
               const next = !showSchedule;
               setShowSchedule(next);
-              if (next) setShowSheet(false); // never stack two panels
+              if (next) {
+                setShowSheet(false); // never stack two panels
+                setShowChecks(false);
+              }
             }}
             className={`ml-1 flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
               showSchedule
@@ -830,6 +1271,23 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
             }`}
           >
             <Table2 size={14} /> Schedules
+          </button>
+          <button
+            type="button"
+            title="Building regulations checks for the project region"
+            onClick={() => {
+              const next = !showChecks;
+              setShowChecks(next);
+              if (next) {
+                setShowSheet(false);
+                setShowSchedule(false);
+              }
+            }}
+            className={`ml-1 flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+              showChecks ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+            }`}
+          >
+            <ShieldCheck size={14} /> Checks
           </button>
           <button
             type="button"
@@ -849,7 +1307,7 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
       </header>
 
       <div className="flex min-h-0 flex-1">
-        <nav className="flex w-14 shrink-0 flex-col items-center gap-1 border-r border-slate-200 bg-white py-2">
+        <nav className="flex w-14 shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-slate-200 bg-white py-2">
           {TOOLS.map((t) => {
             const Icon = t.icon;
             const active = tool === t.id;
@@ -892,9 +1350,56 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
               )}
               {tool === "column" && (
                 <>
+                  <SelectField
+                    label="Type"
+                    inline
+                    value={pillarType.id}
+                    options={PILLAR_TYPES.map((t) => ({ value: t.id, label: t.name }))}
+                    onChange={choosePillarType}
+                  />
                   <NumberField label="W" inline min={0.05} value={column.w} onChange={(v) => setColumn((c) => ({ ...c, w: v }))} />
                   <NumberField label="D" inline min={0.05} value={column.d} onChange={(v) => setColumn((c) => ({ ...c, d: v }))} />
                   <NumberField label="H" inline min={0.3} value={column.h} onChange={(v) => setColumn((c) => ({ ...c, h: v }))} />
+                </>
+              )}
+              {tool === "item" && (
+                <>
+                  <Segmented
+                    value={itemCategory}
+                    options={[
+                      { value: "beam", label: "Beam", title: "Lofted beams, joists and arches" },
+                      { value: "joint", label: "Joint", title: "Plates, cleats and brackets" },
+                    ]}
+                    onChange={chooseItemCategory}
+                  />
+                  <SelectField
+                    label="Type"
+                    inline
+                    value={itemType.id}
+                    options={itemTypePool.map((t) => ({ value: t.id, label: t.name }))}
+                    onChange={chooseItemType}
+                  />
+                  <NumberField
+                    label={itemCategory === "beam" ? "Soffit" : "Base"}
+                    inline
+                    step={0.05}
+                    value={itemElevation}
+                    onChange={setItemElevOverride}
+                  />
+                  {itemCategory === "beam" && (
+                    <NumberField
+                      label="Rise"
+                      inline
+                      step={0.05}
+                      value={itemRise}
+                      onChange={setItemRiseOverride}
+                    />
+                  )}
+                  <span className="text-xs text-slate-500">
+                    {itemCategory === "beam"
+                      ? "Click the start and end · Rise arcs the member"
+                      : "Click to place the plate or bracket"}
+                  </span>
                 </>
               )}
               {tool === "slab" && (
@@ -912,6 +1417,12 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
                     onChange={setRoofOverhang}
                   />
                 </>
+              )}
+              {tool === "room" && (
+                <span className="text-xs text-slate-600">
+                  Sketch the room outline, then name it – the name appears in 3D, on the plans and
+                  in the schedules
+                </span>
               )}
               {tool === "door" && (
                 <SelectField
@@ -980,9 +1491,32 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
               )}
               {(tool === "wall" ||
                 tool === "column" ||
+                tool === "item" ||
                 tool === "slab" ||
+                tool === "roof" ||
+                tool === "room" ||
                 tool === "run" ||
                 tool === "device") && <Toggle checked={snap} onChange={setSnap} label="Snap" />}
+              {tool === "measure" && (
+                <>
+                  <span className="text-xs text-slate-600">
+                    Measure on {activeLevel.name} · snaps to endpoints and the grid
+                  </span>
+                  <button
+                    type="button"
+                    title="Clear the measurement"
+                    onClick={() => engineRef.current?.cancelDrawing()}
+                    className="rounded-md border border-slate-200 px-2 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
+              {tool === "section" && (
+                <span className="text-xs text-slate-600">
+                  Click a face to cut along it · click again for another cut · Esc to finish
+                </span>
+              )}
             </div>
           )}
 
@@ -1008,6 +1542,21 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
                 cut @ {cutHeight.toFixed(2)} m
               </span>
             )}
+            {sections.length > 0 && (
+              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                {sections.length} section{sections.length === 1 ? "" : "s"}
+              </span>
+            )}
+            {hiddenIds.length > 0 && (
+              <button
+                type="button"
+                title="Show hidden elements again"
+                onClick={() => setHiddenIds([])}
+                className="pointer-events-auto flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 transition hover:bg-slate-200"
+              >
+                <EyeOff size={10} /> {hiddenIds.length} hidden
+              </button>
+            )}
           </div>
 
           {/* status */}
@@ -1029,8 +1578,27 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
             </div>
           </div>
 
+          {/* storey mini-map: click a level / system / element to navigate */}
+          {showMiniMap && (
+            <div className="pointer-events-none absolute bottom-3 right-3 z-10">
+              <MiniMap
+                model={model}
+                levels={model.levels}
+                activeLevelId={activeLevel.id}
+                discipline={discipline}
+                selectedId={selectedId}
+                onLevel={setActiveLevelChoice}
+                onDiscipline={setDiscipline}
+                onSelect={selectFromBrowser}
+              />
+            </div>
+          )}
+
           {showSchedule && (
             <SchedulePanel model={model} projectName={name} onClose={() => setShowSchedule(false)} />
+          )}
+          {showChecks && (
+            <ChecksPanel model={model} region={region} onClose={() => setShowChecks(false)} />
           )}
           {showSheet && (
             <DrawingSetPanel
@@ -1038,6 +1606,7 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
               projectName={name}
               initialMeta={sheetMeta}
               activeLevelId={activeLevel.id}
+              region={region}
               onMetaChange={changeSheetMeta}
               onClose={() => setShowSheet(false)}
             />
@@ -1081,7 +1650,13 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
                 type="button"
                 title={`Help for the ${tab} panel`}
                 onClick={() =>
-                  openHelp(tab === "properties" ? "properties" : tab === "project" ? "project" : "ai")
+                  openHelp(
+                    tab === "properties"
+                      ? "properties"
+                      : tab === "project" || tab === "systems"
+                        ? "project"
+                        : "ai",
+                  )
                 }
                 className="border-b-2 border-transparent px-3 text-sm font-semibold text-slate-400 transition hover:text-blue-600"
               >
@@ -1096,6 +1671,8 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
                   model={model}
                   selected={selected}
                   marks={marks}
+                  nameFocusId={nameFocusId}
+                  onNameFocused={clearNameFocus}
                   onUpdate={updateElement}
                   onMoveWallPoint={moveWallPoint}
                   onChangeLevel={changeLevel}
@@ -1114,6 +1691,8 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
                   planMode={viewMode === "plan"}
                   snap={snap}
                   grid={grid}
+                  region={region}
+                  brief={brief}
                   onActiveLevel={setActiveLevelChoice}
                   onUpdateLevel={updateLevel}
                   onAddLevel={addLevel}
@@ -1127,7 +1706,31 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
                   onCutHeight={setCutAbs}
                   onSnap={setSnap}
                   onGrid={setGrid}
+                  onRegion={changeRegion}
+                  onBrief={changeBrief}
                   onSelect={selectFromBrowser}
+                  sections={sections}
+                  faceCutArmed={tool === "section"}
+                  viewpoints={viewpoints}
+                  onAddSection={addSection}
+                  onUpdateSection={updateSection}
+                  onRemoveSection={removeSection}
+                  onFaceCut={toggleFaceCut}
+                  onSaveViewpoint={saveViewpoint}
+                  onLoadViewpoint={loadViewpoint}
+                  onRenameViewpoint={renameViewpoint}
+                  onDeleteViewpoint={deleteViewpoint}
+                />
+              ) : tab === "systems" ? (
+                <SystemsPanel
+                  model={model}
+                  level={activeLevel}
+                  marks={marks}
+                  discipline={discipline}
+                  selectedId={selectedId}
+                  onDiscipline={setDiscipline}
+                  onSelect={selectFromBrowser}
+                  onFocus={focusSystem}
                 />
               ) : null}
               {/* Kept mounted while hidden so a pending proposal / chat survives tab switches. */}
@@ -1138,6 +1741,8 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
                   model={model}
                   activeLevelId={activeLevel.id}
                   selectedId={selectedId}
+                  region={region}
+                  brief={brief}
                   onApplyModel={applyAiModel}
                 />
               </div>
@@ -1186,7 +1791,106 @@ export default function Editor({ projectId, initialName, initialModel, initialMe
           onClose={() => setShowHelp(false)}
         />
       )}
+
+      {contextMenu && (
+        <div
+          ref={contextMenuRef}
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          className="fixed z-50 w-56 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 shadow-xl"
+          role="menu"
+        >
+          {menuTargetId ? (
+            <>
+              <div className="border-b border-slate-100 px-3 py-1.5 text-[11px] font-semibold text-slate-600">
+                {marks.get(menuTargetId) ?? "Element"}
+                {menuSystem && (
+                  <span className="font-normal text-slate-400">
+                    {" "}
+                    · {menuSystem === "architecture" ? "Architecture" : systemDef(menuSystem).name}
+                  </span>
+                )}
+              </div>
+              <MenuItem
+                onClick={() => {
+                  selectFromBrowser(menuTargetId);
+                  setContextMenu(null);
+                }}
+              >
+                Select
+              </MenuItem>
+              <MenuItem onClick={() => menuFocus(menuTargetId)}>Zoom to selection</MenuItem>
+              {menuSystem && (
+                <MenuItem onClick={() => menuIsolate(menuTargetId)}>
+                  {menuSystem === "architecture"
+                    ? "Isolate architecture"
+                    : `Isolate ${systemDef(menuSystem).name}`}
+                </MenuItem>
+              )}
+              <MenuItem onClick={() => menuHide(menuTargetId)}>Hide element</MenuItem>
+              {hiddenIds.length > 0 && (
+                <MenuItem
+                  onClick={() => {
+                    setHiddenIds([]);
+                    setContextMenu(null);
+                  }}
+                >
+                  Show all hidden ({hiddenIds.length})
+                </MenuItem>
+              )}
+            </>
+          ) : (
+            <>
+              <MenuItem
+                onClick={() => {
+                  engineRef.current?.fit();
+                  setContextMenu(null);
+                }}
+              >
+                Zoom to fit
+              </MenuItem>
+              <MenuItem
+                onClick={() => {
+                  setDiscipline("all");
+                  setHiddenIds([]);
+                  setContextMenu(null);
+                }}
+              >
+                Show everything
+              </MenuItem>
+              {sections.length > 0 && (
+                <MenuItem
+                  onClick={() => {
+                    setSections([]);
+                    setContextMenu(null);
+                  }}
+                >
+                  Clear section cuts ({sections.length})
+                </MenuItem>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </div>
+  );
+}
+
+function MenuItem({
+  onClick,
+  children,
+}: {
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={onClick}
+      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 transition hover:bg-slate-100"
+    >
+      {children}
+    </button>
   );
 }
 

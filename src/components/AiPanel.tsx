@@ -18,7 +18,9 @@ import {
 } from "lucide-react";
 import { applyOps, type ApplyOpsResult, type BimOp, type RejectedOp } from "@/lib/bim/ops";
 import { describeModel } from "@/lib/bim/describe";
+import type { ProjectBrief } from "@/lib/bim/brief";
 import type { BimModel } from "@/lib/bim/types";
+import type { RegionCode } from "@/lib/code/jurisdictions";
 import {
   type AiChatResponse,
   type AiConfig,
@@ -48,6 +50,10 @@ interface Props {
   model: BimModel;
   activeLevelId: string;
   selectedId: string | null;
+  /** Building-regulations region stored on the project; included in the model snapshot. */
+  region: RegionCode;
+  /** The brief the project was created from, when there is one. */
+  brief?: ProjectBrief | null;
   onApplyModel: (next: BimModel, meta: AiApplyMeta) => void;
 }
 
@@ -57,6 +63,8 @@ export default function AiPanel({
   model,
   activeLevelId,
   selectedId,
+  region,
+  brief,
   onApplyModel,
 }: Props) {
   const [settings, setSettings] = useState<StoredSettings>(() => loadSettings() ?? DEFAULT_SETTINGS);
@@ -221,7 +229,13 @@ export default function AiPanel({
     setInput("");
     setBusy(true);
     try {
-      const context = describeModel(modelRef.current, { projectName, activeLevelId, selectedId });
+      const context = describeModel(modelRef.current, {
+        projectName,
+        activeLevelId,
+        selectedId,
+        region,
+        brief: brief ?? undefined,
+      });
       const res = await fetch("/api/ai/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

@@ -15,6 +15,9 @@ export const pool =
   globalForDb.__arenaNextJsPostgresqlPool ??
   new Pool({
     connectionString: databaseUrl,
+    // Fail fast when the database is unreachable (e.g. container stopped): without
+    // this, pg waits indefinitely and every DB-backed page hangs instead of erroring.
+    connectionTimeoutMillis: 5000,
   });
 
 if (process.env.NODE_ENV !== "production") {

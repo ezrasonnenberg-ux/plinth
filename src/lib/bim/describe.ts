@@ -4,10 +4,22 @@ import {
   WALL_TYPES,
   computeMarks,
   deviceTypeOf,
+  itemTypeOf,
+  itemTypesOf,
   runTypeOf,
   wallTypeOf,
 } from "./types";
-import { devicePosition, polygonArea, polylineLength, wallVector } from "./rules";
+import {
+  devicePosition,
+  dist,
+  memberLength,
+  polygonArea,
+  polylineLength,
+  wallVector,
+} from "./rules";
+import { regionOf, type RegionCode } from "@/lib/code/jurisdictions";
+import { runChecks } from "@/lib/code/checks";
+import { briefAreaM2, briefSummary, briefTerms, storeyLabel, type ProjectBrief } from "./brief";
 
 /**
  * Compact, token-friendly snapshot of the model that is sent to the LLM as
@@ -19,6 +31,10 @@ export interface DescribeOptions {
   projectName?: string;
   activeLevelId?: string;
   selectedId?: string | null;
+  /** Region the project is checked against; tells the assistant what building regulations apply. */
+  region?: RegionCode;
+  /** The brief the project was started from; tells the assistant what the client asked for. */
+  brief?: ProjectBrief;
   /** Full element listing up to this count; beyond it only a grouped summary is added. */
   maxElements?: number;
 }
@@ -35,12 +51,38 @@ export function describeModel(model: BimModel, opts: DescribeOptions = {}): stri
   const activeLevel = opts.activeLevelId
     ? levelsById.get(opts.activeLevelId)
     : [...model.levels].sort((a, b) => a.elevation - b.elevation)[0];
+  const checkReport = opts.region ? runChecks(model, opts.region) : null;
 
   const lines: string[] = [];
   lines.push(`PROJECT: ${opts.projectName ?? "Untitled"}`);
+  if (opts.brief) {
+    const b = opts.brief;
+    const t = briefTerms(b.buildingUse);
+    lines.push(`PROJECT BRIEF (what the client asked for at the start): ${briefSummary(b)}`);
+    lines.push(
+      `- The design target is a ${storeyLabel(b.storeys).toLowerCase()} ${b.buildingUse} building of about ${Math.round(briefAreaM2(b.areaSqFt))} m² with ${b.bedrooms} ${b.bedrooms === 1 ? t.room : t.roomPlural} and ${b.bathrooms} ${b.bathrooms === 1 ? t.bathroom : t.bathroomPlural}. Use it to judge whether a change stays on brief; the model listing below is the truth of what is drawn.`,
+    );
+  }
   lines.push(
     "UNITS: metres. Plan coordinates are [x, z]; vertical position comes from the element's level elevation.",
   );
+  if (opts.region) {
+    const r = regionOf(opts.region);
+    lines.push(`BUILDING REGULATIONS REGION: ${r.name} (${r.statusLabel})`);
+    lines.push(`- Basis: ${r.basis}`);
+    if (r.coverage === "none") {
+      lines.push(
+        `- Plinth holds no rule pack or guidance for ${r.name}: if the user asks whether the design meets building regulations, say plainly that ${r.name} is not covered yet and point to the official guidance instead of guessing.`,
+      );
+    } else if (r.coverage === "partial") {
+      lines.push(`- Partly covered: ${r.note}`);
+    }
+    if (checkReport && checkReport.verdict !== "not-covered") {
+      lines.push(
+        `- Plinth has an indicative check engine; its current findings from this model are listed under BUILDING REGULATIONS CHECKS below. Do not invent other results.`,
+      );
+    }
+  }
   if (activeLevel) {
     lines.push(`ACTIVE LEVEL: "${activeLevel.name}" (view + default target for new elements)`);
   }
@@ -71,6 +113,17 @@ export function describeModel(model: BimModel, opts: DescribeOptions = {}): stri
   }
 
   lines.push("");
+  lines.push(
+    'ITEM TYPES (construction catalogue — pass an id or keyword as "item" on add_column, add_member, add_component):',
+  );
+  for (const category of ["pillar", "beam", "joint"] as const) {
+    const list = itemTypesOf(category)
+      .map((t) => `${t.id} (${t.name}, ${f(t.width)} × ${f(t.depth)} m)`)
+      .join(", ");
+    lines.push(`- ${category}: ${list}`);
+  }
+
+  lines.push("");
   const total = model.elements.length;
   lines.push(
     total <= maxElements
@@ -88,7 +141,16 @@ export function describeModel(model: BimModel, opts: DescribeOptions = {}): stri
       );
     } else if (e.type === "column") {
       lines.push(
-        `- ${mark} column | ${lvl} | position ${vec(e.position)} | ${f(e.width)} × ${f(e.depth)} × ${f(e.height)} m (w × d × h)`,
+        `- ${mark} column | ${lvl} | ${itemTypeOf(e, "pillar").id} | position ${vec(e.position)} | ${f(e.width)} × ${f(e.depth)} × ${f(e.height)} m (w × d × h)`,
+      );
+    } else if (e.type === "member") {
+      const rise = e.rise ? ` | rise ${f(e.rise)} m (arched)` : " | straight";
+      lines.push(
+        `- ${mark} member | ${lvl} | ${itemTypeOf(e, "beam").id} | start ${vec(e.start)} → end ${vec(e.end)} | span ${f(dist(e.start, e.end))} m | length ${f(memberLength(e))} m | ${f(e.width)} × ${f(e.depth)} m (w × d) | soffit ${f(e.elevation)} m${rise}`,
+      );
+    } else if (e.type === "component") {
+      lines.push(
+        `- ${mark} component | ${lvl} | ${itemTypeOf(e, "joint").id} | position ${vec(e.position)} | base ${f(e.elevation)} m | ${f(e.width)} × ${f(e.depth)} × ${f(e.height)} m (w × d × h) | rotation ${f((e.rotation * 180) / Math.PI)}°`,
       );
     } else if (e.type === "slab") {
       lines.push(
@@ -97,6 +159,10 @@ export function describeModel(model: BimModel, opts: DescribeOptions = {}): stri
     } else if (e.type === "roof") {
       lines.push(
         `- ${mark} roof | ${lvl} | points ${pts(e.points)} | rise ${f(e.rise)} m | overhang ${f(e.overhang)} m | footprint ${f(polygonArea(e.points))} m²`,
+      );
+    } else if (e.type === "room") {
+      lines.push(
+        `- ${mark} room "${e.name}" | ${lvl} | points ${pts(e.points)} | area ${f(polygonArea(e.points))} m²`,
       );
     } else if (e.type === "run") {
       lines.push(
@@ -109,7 +175,7 @@ export function describeModel(model: BimModel, opts: DescribeOptions = {}): stri
       lines.push(
         `- ${mark} device | ${lvl} | ${e.system} | ${deviceTypeOf(e).id} | position ${vec(devicePosition(model, e))} | elevation ${f(e.elevation)} m${host}`,
       );
-    } else {
+    } else if (e.type === "door" || e.type === "window") {
       const host = marks.get(e.hostId) ?? e.hostId;
       lines.push(
         `- ${mark} ${e.type} | ${lvl} | host ${host} | offset ${f(e.offset)} m from wall start | ${f(e.width)} × ${f(e.height)} m | sill ${f(e.sill)} m`,
@@ -125,6 +191,22 @@ export function describeModel(model: BimModel, opts: DescribeOptions = {}): stri
     }
     lines.push(`... ${total - shown.length} more elements not listed in detail:`);
     for (const [key, count] of groups) lines.push(`  ${count} × ${key}`);
+  }
+
+  if (checkReport && checkReport.verdict !== "not-covered") {
+    const shownFindings = checkReport.findings.filter((f) => f.status !== "not-applicable");
+    if (shownFindings.length > 0) {
+      lines.push("");
+      lines.push(
+        `BUILDING REGULATIONS CHECKS (indicative, computed from the model; verdict ${checkReport.verdict}):`,
+      );
+      for (const f of shownFindings) {
+        const guidance = f.guidance ? `; ${f.guidance}` : "";
+        lines.push(
+          `- [${f.status}] ${f.part} — ${f.title}: ${f.detail} (basis: ${f.citation}${guidance})`,
+        );
+      }
+    }
   }
 
   return lines.join("\n");

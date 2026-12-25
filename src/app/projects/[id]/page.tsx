@@ -1,7 +1,7 @@
 import { notFound } from "next/navigation";
 import Editor from "@/components/Editor";
 import { getProject } from "@/lib/bim/repo";
-import { parseSheetMeta } from "@/lib/bim/drawings/types";
+import { parseProjectMeta } from "@/lib/bim/projectMeta";
 
 export const dynamic = "force-dynamic";
 
@@ -11,7 +11,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
   if (!Number.isInteger(n) || n <= 0) notFound();
   const found = await getProject(n);
   if (!found) notFound();
-  const meta = parseSheetMeta(found.project.meta) ?? {};
+  const meta = parseProjectMeta(found.project.meta);
 
   return (
     <Editor
@@ -19,6 +19,9 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
       initialName={found.project.name}
       initialModel={found.model}
       initialMeta={meta}
+      initialRegion={meta?.region}
+      initialBrief={meta?.brief}
+      initialViewpoints={meta?.viewpoints}
     />
   );
 }

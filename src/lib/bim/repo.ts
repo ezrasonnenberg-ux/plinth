@@ -1,6 +1,9 @@
 import { desc, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { elements, levels, projects } from "@/db/schema";
+import { DEFAULT_REGION, type RegionCode } from "@/lib/code/jurisdictions";
+import type { ProjectBrief } from "./brief";
+import { buildBriefModel } from "./briefModel";
 import type { BimElement, BimModel } from "./types";
 import { emptyModel } from "./sample";
 import { buildTemplate } from "./templates";
@@ -9,6 +12,8 @@ export interface ProjectSummary {
   id: number;
   name: string;
   updatedAt: Date;
+  /** Stored project metadata (issue information, region); untrusted – parse before use. */
+  meta: unknown;
   elementCount: number;
   levelCount: number;
 }
@@ -19,6 +24,7 @@ export async function listProjects(): Promise<ProjectSummary[]> {
       id: projects.id,
       name: projects.name,
       updatedAt: projects.updatedAt,
+      meta: projects.meta,
       // explicit aliases: drizzle omits table prefixes in single-table selects
       elementCount: sql<number>`(select count(*)::int from elements e where e.project_id = projects.id)`,
       levelCount: sql<number>`(select count(*)::int from levels l where l.project_id = projects.id)`,
@@ -74,10 +80,20 @@ async function writeModel(
   }
 }
 
-export async function createProject(name: string, template: string) {
-  const model = buildTemplate(template) ?? emptyModel();
+export async function createProject(
+  name: string,
+  template: string,
+  region: RegionCode = DEFAULT_REGION,
+  brief?: ProjectBrief | null,
+) {
+  // A brief builds its own starter model; otherwise the named template (or a
+  // blank canvas) is used.
+  const model = brief ? buildBriefModel(brief) : (buildTemplate(template) ?? emptyModel());
   return db.transaction(async (tx) => {
-    const [row] = await tx.insert(projects).values({ name }).returning({ id: projects.id });
+    const [row] = await tx
+      .insert(projects)
+      .values({ name, meta: brief ? { region, brief } : { region } })
+      .returning({ id: projects.id });
     await writeModel(tx, row.id, model);
     return row.id;
   });

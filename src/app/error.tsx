@@ -14,7 +14,7 @@ export default function Error({
   reset: () => void;
 }) {
   return (
-    <main className="grid min-h-screen place-items-center bg-slate-50 px-6">
+    <main className="grid min-h-screen place-items-center bg-paper px-6">
       <div className="max-w-md text-center">
         <p className="text-sm font-semibold uppercase tracking-wider text-rose-600">Something broke</p>
         <h1 className="mt-3 text-3xl font-semibold tracking-tight text-slate-900">

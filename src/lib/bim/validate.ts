@@ -17,7 +17,33 @@ function validElement(x: unknown): x is BimElement {
     case "wall":
       return str(e.typeId) && vec(e.start) && vec(e.end) && num(e.height);
     case "column":
-      return vec(e.position) && num(e.width) && num(e.depth) && num(e.height);
+      return (
+        vec(e.position) &&
+        num(e.width) &&
+        num(e.depth) &&
+        num(e.height) &&
+        (e.typeId === undefined || str(e.typeId))
+      );
+    case "member":
+      return (
+        str(e.typeId) &&
+        vec(e.start) &&
+        vec(e.end) &&
+        num(e.width) &&
+        num(e.depth) &&
+        num(e.elevation) &&
+        (e.rise === undefined || num(e.rise))
+      );
+    case "component":
+      return (
+        str(e.typeId) &&
+        vec(e.position) &&
+        num(e.rotation) &&
+        num(e.elevation) &&
+        num(e.width) &&
+        num(e.depth) &&
+        num(e.height)
+      );
     case "slab":
       return Array.isArray(e.points) && e.points.length >= 3 && e.points.every(vec) && num(e.thickness);
     case "roof":
@@ -32,6 +58,14 @@ function validElement(x: unknown): x is BimElement {
     case "door":
     case "window":
       return str(e.hostId) && num(e.offset) && num(e.width) && num(e.height) && num(e.sill);
+    case "room":
+      return (
+        str(e.name) &&
+        Array.isArray(e.points) &&
+        e.points.length >= 3 &&
+        e.points.length <= 64 &&
+        e.points.every(vec)
+      );
     case "run":
       return (
         isSystem(e.system) &&

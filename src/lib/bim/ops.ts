@@ -7,13 +7,21 @@ import {
   computeMarks,
   isDevice,
   isOpening,
+  isRoom,
   isWall,
+  itemTypesOf,
+  nextRoomName,
   type BimElement,
   type BimModel,
   type ColumnEl,
+  type ComponentEl,
+  type ItemCategory,
+  type ItemType,
   type Level,
+  type MemberEl,
   type OpeningEl,
   type RoofEl,
+  type RoomEl,
   type SlabEl,
   type Vec2,
   type WallEl,
@@ -95,28 +103,35 @@ function pointsField(v: unknown, field: string): Opt<Vec2[]> {
 const boolField = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
 
 // Fields allowed in an update_element patch, with generic numeric ranges.
+// The ranges are deliberately wide: each element handler re-clamps to its own
+// limits (e.g. a roof rise is positive, a member rise may be negative and is
+// capped at half its span).
 const PATCH_NUMBER: Record<string, [number, number]> = {
-  height: [0.3, 50],
-  width: [0.1, 10],
-  depth: [0.05, 5],
+  height: [0.01, 50],
+  width: [0.01, 10],
+  depth: [0.01, 5],
   offset: [-500, 500],
   sill: [0, 10],
   thickness: [0.05, 2],
-  rise: [0.3, 20],
+  rise: [-50, 50],
   overhang: [0, 5],
   elevation: [-50, 200],
   slope: [-1, 1],
+  rotation: [-7, 7],
 };
 const PATCH_VEC = new Set(["start", "end", "position"]);
 const PATCH_POINTS = new Set(["points"]);
-const PATCH_STRING = new Set(["level", "levelId", "typeId", "wallType"]);
+const PATCH_STRING = new Set(["level", "levelId", "typeId", "wallType", "name"]);
 
 // Fields each element type accepts in an update_element patch.
 const UPDATE_FIELDS: Record<BimElement["type"], string[]> = {
   wall: ["height", "start", "end", "typeId", "wallType", "level", "levelId"],
-  column: ["position", "width", "depth", "height", "level", "levelId"],
+  column: ["position", "width", "depth", "height", "typeId", "level", "levelId"],
+  member: ["start", "end", "width", "depth", "elevation", "rise", "typeId", "level", "levelId"],
+  component: ["position", "rotation", "elevation", "width", "depth", "height", "typeId", "level", "levelId"],
   slab: ["points", "thickness", "level", "levelId"],
   roof: ["points", "rise", "overhang", "level", "levelId"],
+  room: ["name", "points", "level", "levelId"],
   door: ["offset", "width", "height"],
   window: ["offset", "width", "height", "sill"],
   run: ["points", "elevation", "slope", "typeId", "level", "levelId"],
@@ -213,7 +228,48 @@ function sanitizeOp(raw: unknown): BimOp | string {
       if (typeof depth === "string") return depth;
       const height = numField(raw.height, "height", 0.3, 50);
       if (typeof height === "string") return height;
-      return { op, key, level: levelRef, position, width, depth, height };
+      const itemRead = readStr(raw.item, "item", 60);
+      if (itemRead.error) return itemRead.error;
+      return { op, key, level: levelRef, position, width, depth, height, item: itemRead.value };
+    }
+    case "add_member": {
+      const start = vecField(raw.start, "start");
+      if (typeof start === "string") return start;
+      if (!start) return "add_member needs a start point [x, z]";
+      const end = vecField(raw.end, "end");
+      if (typeof end === "string") return end;
+      if (!end) return "add_member needs an end point [x, z]";
+      const width = numField(raw.width, "width", 0.01, 5);
+      if (typeof width === "string") return width;
+      const depth = numField(raw.depth, "depth", 0.01, 5);
+      if (typeof depth === "string") return depth;
+      const elevation = numField(raw.elevation, "elevation", -50, 200);
+      if (typeof elevation === "string") return elevation;
+      // Rise sign matters (arch up / sag down) and its limit depends on the span,
+      // so only the magnitude bound is checked here; applyAddMember checks the span.
+      const rise = numField(raw.rise, "rise", -50, 50);
+      if (typeof rise === "string") return rise;
+      const itemRead = readStr(raw.item, "item", 60);
+      if (itemRead.error) return itemRead.error;
+      return { op, key, level: levelRef, start, end, item: itemRead.value, width, depth, elevation, rise };
+    }
+    case "add_component": {
+      const position = vecField(raw.position, "position");
+      if (typeof position === "string") return position;
+      if (!position) return "add_component needs a position [x, z]";
+      const width = numField(raw.width, "width", 0.01, 5);
+      if (typeof width === "string") return width;
+      const depth = numField(raw.depth, "depth", 0.01, 5);
+      if (typeof depth === "string") return depth;
+      const height = numField(raw.height, "height", 0.01, 20);
+      if (typeof height === "string") return height;
+      const elevation = numField(raw.elevation, "elevation", -50, 200);
+      if (typeof elevation === "string") return elevation;
+      const rotation = numField(raw.rotation, "rotation", -7, 7);
+      if (typeof rotation === "string") return rotation;
+      const itemRead = readStr(raw.item, "item", 60);
+      if (itemRead.error) return itemRead.error;
+      return { op, key, level: levelRef, position, item: itemRead.value, rotation, elevation, width, depth, height };
     }
     case "add_slab": {
       const points = pointsField(raw.points, "points");
@@ -269,6 +325,8 @@ function sanitizeOp(raw: unknown): BimOp | string {
       if (typeof height === "string") return height;
       const wallTypeRead = readStr(raw.wallType, "wallType", 80);
       if (wallTypeRead.error) return wallTypeRead.error;
+      const nameRead = readStr(raw.name, "name", 80);
+      if (nameRead.error) return nameRead.error;
       const pad = numField(raw.pad, "pad", 0, 5);
       if (typeof pad === "string") return pad;
       return {
@@ -279,6 +337,7 @@ function sanitizeOp(raw: unknown): BimOp | string {
         z0,
         x1,
         z1,
+        name: nameRead.value,
         height,
         wallType: wallTypeRead.value,
         slab: boolField(raw.slab),
@@ -399,6 +458,41 @@ function resolveWallType(ref?: string): WallType | null {
   return WALL_TYPES.find((t) => t.name.toLowerCase().includes(r)) ?? null;
 }
 
+/**
+ * Resolve a construction item from an id, exact name or keyword, within a
+ * category. With no reference the category's first item is used, which is what
+ * makes `add_column` / `add_member` / `add_component` work without an `item`.
+ * Returns null for an unknown reference so the caller can report it.
+ */
+function resolveItem(ref: string | undefined, category: ItemCategory): ItemType | null {
+  const list = itemTypesOf(category);
+  const fallback = list[0] ?? null;
+  if (typeof ref !== "string" || !ref.trim()) return fallback;
+  const r = ref.trim().toLowerCase();
+  const exact = list.find((t) => t.id.toLowerCase() === r || t.name.toLowerCase() === r);
+  if (exact) return exact;
+  const keyword = list.filter((t) => t.id.toLowerCase().includes(r) || t.name.toLowerCase().includes(r));
+  if (keyword.length) return keyword[0];
+  // Material / trade keywords: "steel beam", "timber joist", "concrete pillar" …
+  if (category === "beam") {
+    if (/(steel|i-?beam|i section|ub|universal)/.test(r)) return list.find((t) => t.material === "steel") ?? null;
+    if (/(timber|wood|joist|sawn|rafter|lintel)/.test(r)) return list.find((t) => t.material === "timber") ?? null;
+    if (/(concrete|rc|reinforced)/.test(r)) return list.find((t) => t.material === "concrete") ?? null;
+  }
+  if (category === "pillar") {
+    if (/(round|circular|cylinder|pile|\bø|diameter)/.test(r)) return list.find((t) => t.shape === "round") ?? null;
+    if (/(steel|post|h-?column|i-?beam)/.test(r)) return list.find((t) => t.material === "steel") ?? null;
+    if (/(timber|wood|post)/.test(r)) return list.find((t) => t.material === "timber") ?? null;
+    if (/concrete/.test(r)) return list.find((t) => t.material === "concrete") ?? null;
+  }
+  if (category === "joint") {
+    if (/(plate|base)/.test(r)) return list.find((t) => t.id === "joint-base-plate") ?? null;
+    if (/(bracket|timber|wood)/.test(r)) return list.find((t) => t.material === "timber") ?? null;
+    if (/(cleat|steel|connection|connector)/.test(r)) return list.find((t) => t.id === "joint-steel-cleat") ?? null;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Apply side: a typed context shared by the per-operation handlers below.
 // ---------------------------------------------------------------------------
@@ -517,6 +611,8 @@ type UpdateLevelOp = Extract<BimOp, { op: "update_level" }>;
 type DeleteLevelOp = Extract<BimOp, { op: "delete_level" }>;
 type AddWallOp = Extract<BimOp, { op: "add_wall" }>;
 type AddColumnOp = Extract<BimOp, { op: "add_column" }>;
+type AddMemberOp = Extract<BimOp, { op: "add_member" }>;
+type AddComponentOp = Extract<BimOp, { op: "add_component" }>;
 type AddSlabOp = Extract<BimOp, { op: "add_slab" }>;
 type AddRoofOp = Extract<BimOp, { op: "add_roof" }>;
 type AddOpeningOp = Extract<BimOp, { op: "add_opening" }>;
@@ -671,7 +767,10 @@ function applyAddWall(op: AddWallOp, ctx: OpContext) {
   ctx.changed = true;
 }
 
-/** `add_column`: place a rectangular column on a level. */
+/**
+ * `add_column`: place a pillar on a level. The catalogue item picks the section
+ * shape and material; width / depth / height fall back to the item's own sizes.
+ */
 function applyAddColumn(op: AddColumnOp, ctx: OpContext) {
   const level = ctx.resolveLevel(op.level);
   if (!level) {
@@ -682,15 +781,21 @@ function applyAddColumn(op: AddColumnOp, ctx: OpContext) {
     ctx.skip("Column position must be [x, z] with two numbers");
     return;
   }
+  const item = resolveItem(op.item, "pillar");
+  if (!item) {
+    ctx.skip(`Unknown pillar item "${op.item}"`);
+    return;
+  }
   const id = uid("c-");
   const column: ColumnEl = {
     id,
     type: "column",
     levelId: level.id,
+    typeId: item.id,
     position: normVec(op.position),
-    width: round3(clamp(numOr(op.width, OP_DEFAULTS.column.width), 0.05, 5)),
-    depth: round3(clamp(numOr(op.depth, OP_DEFAULTS.column.depth), 0.05, 5)),
-    height: round3(clamp(numOr(op.height, OP_DEFAULTS.column.height), 0.3, 50)),
+    width: round3(clamp(numOr(op.width, item.width), 0.05, 5)),
+    depth: round3(clamp(numOr(op.depth, item.depth), 0.05, 5)),
+    height: round3(clamp(numOr(op.height, item.defaultHeight || OP_DEFAULTS.column.height), 0.3, 50)),
   };
   ctx.model = { ...ctx.model, elements: [...ctx.model.elements, column] };
   if (op.key) ctx.elementRefs.set(op.key, id);
@@ -698,7 +803,108 @@ function applyAddColumn(op: AddColumnOp, ctx: OpContext) {
     index: ctx.index,
     op: ctx.opName,
     kind: "add",
-    summary: `Add column ${ctx.markOf(id)} (${fmt(column.width)} × ${fmt(column.depth)} × ${fmt(column.height)} m) on ${level.name}`,
+    summary: `Add ${item.name} ${ctx.markOf(id)} (${fmt(column.width)} × ${fmt(column.depth)} × ${fmt(column.height)} m) on ${level.name}`,
+    elementIds: [id],
+    levelId: level.id,
+  });
+  ctx.changed = true;
+}
+
+/**
+ * `add_member`: place a beam / arch between two plan points. The rise limit
+ * depends on the span, so it is checked here rather than in the sanitiser.
+ */
+function applyAddMember(op: AddMemberOp, ctx: OpContext) {
+  const level = ctx.resolveLevel(op.level);
+  if (!level) {
+    ctx.skip(`Unknown level "${op.level ?? "active"}"`);
+    return;
+  }
+  const item = resolveItem(op.item, "beam");
+  if (!item) {
+    ctx.skip(`Unknown beam item "${op.item}"`);
+    return;
+  }
+  if (!isVec(op.start) || !isVec(op.end)) {
+    ctx.skip("Member start and end must be [x, z] number pairs");
+    return;
+  }
+  const start = normVec(op.start);
+  const end = normVec(op.end);
+  const span = dist(start, end);
+  if (span < 0.1) {
+    ctx.skip("Member is too short (minimum 0.1 m)");
+    return;
+  }
+  const rise = round3(numOr(op.rise, 0));
+  if (Math.abs(rise) > span / 2 + 1e-9) {
+    ctx.skip(
+      `Member rise ${fmt(Math.abs(rise))} m exceeds half the span (${fmt(span / 2)} m) — the arc would close past a semicircle`,
+    );
+    return;
+  }
+  const id = uid("bm-");
+  const member: MemberEl = {
+    id,
+    type: "member",
+    levelId: level.id,
+    typeId: item.id,
+    start,
+    end,
+    width: round3(clamp(numOr(op.width, item.width), 0.01, 5)),
+    depth: round3(clamp(numOr(op.depth, item.depth), 0.01, 5)),
+    elevation: round3(clamp(numOr(op.elevation, item.defaultElevation), -50, 200)),
+  };
+  if (Math.abs(rise) >= 0.005) member.rise = rise;
+  ctx.model = { ...ctx.model, elements: [...ctx.model.elements, member] };
+  if (op.key) ctx.elementRefs.set(op.key, id);
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "add",
+    summary: `Add ${item.name} ${ctx.markOf(id)} (${fmt(span)} m span${member.rise ? `, rise ${fmt(member.rise)} m` : ""}, soffit ${fmt(member.elevation)} m) on ${level.name}`,
+    elementIds: [id],
+    levelId: level.id,
+  });
+  ctx.changed = true;
+}
+
+/** `add_component`: place a point item (plate, cleat, bracket) on a level. */
+function applyAddComponent(op: AddComponentOp, ctx: OpContext) {
+  const level = ctx.resolveLevel(op.level);
+  if (!level) {
+    ctx.skip(`Unknown level "${op.level ?? "active"}"`);
+    return;
+  }
+  if (!isVec(op.position)) {
+    ctx.skip("Component position must be [x, z] with two numbers");
+    return;
+  }
+  const item = resolveItem(op.item, "joint");
+  if (!item) {
+    ctx.skip(`Unknown joint item "${op.item}"`);
+    return;
+  }
+  const id = uid("j-");
+  const component: ComponentEl = {
+    id,
+    type: "component",
+    levelId: level.id,
+    typeId: item.id,
+    position: normVec(op.position),
+    rotation: round3(numOr(op.rotation, 0)),
+    elevation: round3(clamp(numOr(op.elevation, item.defaultElevation), -50, 200)),
+    width: round3(clamp(numOr(op.width, item.width), 0.01, 5)),
+    depth: round3(clamp(numOr(op.depth, item.depth), 0.01, 5)),
+    height: round3(clamp(numOr(op.height, item.defaultHeight || 0.15), 0.01, 20)),
+  };
+  ctx.model = { ...ctx.model, elements: [...ctx.model.elements, component] };
+  if (op.key) ctx.elementRefs.set(op.key, id);
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "add",
+    summary: `Add ${item.name} ${ctx.markOf(id)} (${fmt(component.width)} × ${fmt(component.depth)} × ${fmt(component.height)} m at ${fmt(component.elevation)} m) on ${level.name}`,
     elementIds: [id],
     levelId: level.id,
   });
@@ -940,13 +1146,30 @@ function applyAddRoom(op: AddRoomOp, ctx: OpContext) {
     if (op.key) ctx.elementRefs.set(`${op.key}:roof`, roofId);
   }
   if (op.key) ctx.elementRefs.set(op.key, wallIds[0]);
+  // The named region itself: it carries the room name that labels, plans and
+  // schedules print, and stays addressable as "<key>:room".
+  const roomId = uid("rm-");
+  const room: RoomEl = {
+    id: roomId,
+    type: "room",
+    levelId: level.id,
+    name: op.name ?? nextRoomName(ctx.model),
+    points: [
+      [x0, z0],
+      [x1, z0],
+      [x1, z1],
+      [x0, z1],
+    ],
+  };
+  ctx.model = { ...ctx.model, elements: [...ctx.model.elements, room] };
+  if (op.key) ctx.elementRefs.set(`${op.key}:room`, roomId);
   const extras = [op.slab !== false ? "slab" : "", op.roof ? "roof" : ""].filter(Boolean);
   ctx.record({
     index: ctx.index,
     op: ctx.opName,
     kind: "add",
-    summary: `Add room ${fmt(roomWidth)} × ${fmt(roomDepth)} m on ${level.name} (4 ${wallType.name.toLowerCase()} walls${extras.length ? `, ${extras.join(", ")}` : ""})`,
-    elementIds: [...wallIds, ...(slabId ? [slabId] : []), ...(roofId ? [roofId] : [])],
+    summary: `Add room “${room.name}” ${fmt(roomWidth)} × ${fmt(roomDepth)} m on ${level.name} (4 ${wallType.name.toLowerCase()} walls${extras.length ? `, ${extras.join(", ")}` : ""})`,
+    elementIds: [...wallIds, ...(slabId ? [slabId] : []), ...(roofId ? [roofId] : []), roomId],
     levelId: level.id,
   });
   ctx.changed = true;
@@ -1008,13 +1231,21 @@ function updateWall(wall: WallEl, patch: Record<string, unknown>, targetLevel: L
   ctx.changed = true;
 }
 
-/** Patch a column's position, section or height. */
+/** Patch a column's position, section, pillar type or height. */
 function updateColumn(column: ColumnEl, patch: Record<string, unknown>, targetLevel: Level | null, ctx: OpContext) {
   const next: ColumnEl = { ...column };
   if (isVec(patch.position)) next.position = normVec(patch.position);
   if (isNum(patch.width)) next.width = round3(clamp(patch.width, 0.05, 5));
   if (isNum(patch.depth)) next.depth = round3(clamp(patch.depth, 0.05, 5));
   if (isNum(patch.height)) next.height = round3(clamp(patch.height, 0.3, 50));
+  if (typeof patch.typeId === "string") {
+    const item = resolveItem(patch.typeId, "pillar");
+    if (!item) {
+      ctx.skip(`Unknown pillar item "${patch.typeId}"`);
+      return;
+    }
+    next.typeId = item.id;
+  }
   if (targetLevel) next.levelId = targetLevel.id;
   const diff = changedFields(column, next);
   if (diff.length === 0) {
@@ -1031,6 +1262,111 @@ function updateColumn(column: ColumnEl, patch: Record<string, unknown>, targetLe
     kind: "update",
     summary: `Update ${ctx.markOf(column.id)} (column: ${diff.join(", ")})`,
     elementIds: [column.id],
+    levelId: next.levelId,
+  });
+  ctx.changed = true;
+}
+
+/**
+ * Patch a member's ends, section, soffit, rise or type. The rise is re-checked
+ * against the span on every patch: an existing arch must also fit the new span
+ * when only the ends move.
+ */
+function updateMember(member: MemberEl, patch: Record<string, unknown>, targetLevel: Level | null, ctx: OpContext) {
+  const next: MemberEl = { ...member };
+  if (isVec(patch.start)) next.start = normVec(patch.start);
+  if (isVec(patch.end)) next.end = normVec(patch.end);
+  if (isNum(patch.width)) next.width = round3(clamp(patch.width, 0.01, 5));
+  if (isNum(patch.depth)) next.depth = round3(clamp(patch.depth, 0.01, 5));
+  if (isNum(patch.elevation)) next.elevation = round3(clamp(patch.elevation, -50, 200));
+  if (typeof patch.typeId === "string") {
+    const item = resolveItem(patch.typeId, "beam");
+    if (!item) {
+      ctx.skip(`Unknown beam item "${patch.typeId}"`);
+      return;
+    }
+    next.typeId = item.id;
+  }
+  const span = dist(next.start, next.end);
+  if (span < 0.1) {
+    ctx.skip("Member would become too short (minimum 0.1 m)");
+    return;
+  }
+  if (isNum(patch.rise)) {
+    const rise = round3(patch.rise);
+    if (Math.abs(rise) > span / 2 + 1e-9) {
+      ctx.skip(
+        `Rise ${fmt(Math.abs(rise))} m exceeds half the span (${fmt(span / 2)} m) — the arc would close past a semicircle`,
+      );
+      return;
+    }
+    if (Math.abs(rise) < 0.005) delete next.rise;
+    else next.rise = rise;
+  } else if (next.rise !== undefined && Math.abs(next.rise) > span / 2 + 1e-9) {
+    ctx.skip(
+      `Existing rise ${fmt(Math.abs(next.rise))} m no longer fits the new span (max ${fmt(span / 2)} m) — lower the rise first`,
+    );
+    return;
+  }
+  if (targetLevel) next.levelId = targetLevel.id;
+  const diff = changedFields(member, next);
+  if (diff.length === 0) {
+    ctx.skip("Update does not change the member");
+    return;
+  }
+  ctx.model = {
+    ...ctx.model,
+    elements: ctx.model.elements.map((element) => (element.id === member.id ? next : element)),
+  };
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "update",
+    summary: `Update ${ctx.markOf(member.id)} (member: ${diff.join(", ")})`,
+    elementIds: [member.id],
+    levelId: next.levelId,
+  });
+  ctx.changed = true;
+}
+
+/** Patch a point item's position, rotation, size, base height or type. */
+function updateComponent(
+  component: ComponentEl,
+  patch: Record<string, unknown>,
+  targetLevel: Level | null,
+  ctx: OpContext,
+) {
+  const next: ComponentEl = { ...component };
+  if (isVec(patch.position)) next.position = normVec(patch.position);
+  if (isNum(patch.rotation)) next.rotation = round3(patch.rotation);
+  if (isNum(patch.elevation)) next.elevation = round3(clamp(patch.elevation, -50, 200));
+  if (isNum(patch.width)) next.width = round3(clamp(patch.width, 0.01, 5));
+  if (isNum(patch.depth)) next.depth = round3(clamp(patch.depth, 0.01, 5));
+  if (isNum(patch.height)) next.height = round3(clamp(patch.height, 0.01, 20));
+  if (typeof patch.typeId === "string") {
+    const item = resolveItem(patch.typeId, "joint");
+    if (!item) {
+      ctx.skip(`Unknown joint item "${patch.typeId}"`);
+      return;
+    }
+    next.typeId = item.id;
+  }
+  if (targetLevel) next.levelId = targetLevel.id;
+  const diff = changedFields(component, next);
+  if (diff.length === 0) {
+    ctx.skip("Update does not change the component");
+    return;
+  }
+  ctx.model = {
+    ...ctx.model,
+    elements: ctx.model.elements.map((element) => (element.id === component.id ? next : element)),
+  };
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "update",
+    summary: `Update ${ctx.markOf(component.id)} (component: ${diff.join(", ")})`,
+    elementIds: [component.id],
     levelId: next.levelId,
   });
   ctx.changed = true;
@@ -1099,6 +1435,46 @@ function updateRoof(roof: RoofEl, patch: Record<string, unknown>, targetLevel: L
     kind: "update",
     summary: `Update ${ctx.markOf(roof.id)} (roof: ${diff.join(", ")})`,
     elementIds: [roof.id],
+    levelId: next.levelId,
+  });
+  ctx.changed = true;
+}
+
+/** Rename a room, move its footprint or put it on another level. */
+function updateRoom(room: RoomEl, patch: Record<string, unknown>, targetLevel: Level | null, ctx: OpContext) {
+  const next: RoomEl = { ...room };
+  if (typeof patch.name === "string") {
+    const name = patch.name.trim();
+    if (!name || name.length > 120) {
+      ctx.skip("Room name must be a non-empty string (max 120 characters)");
+      return;
+    }
+    next.name = name;
+  }
+  if (Array.isArray(patch.points) && patch.points.every(isVec)) {
+    const points = cleanPoints(patch.points as Vec2[]);
+    if (points.length < 3 || polygonArea(points) < 0.01) {
+      ctx.skip("Room footprint would become invalid (3+ distinct corners needed)");
+      return;
+    }
+    next.points = points;
+  }
+  if (targetLevel) next.levelId = targetLevel.id;
+  const diff = changedFields(room, next);
+  if (diff.length === 0) {
+    ctx.skip("Update does not change the room");
+    return;
+  }
+  ctx.model = {
+    ...ctx.model,
+    elements: ctx.model.elements.map((element) => (element.id === room.id ? next : element)),
+  };
+  ctx.record({
+    index: ctx.index,
+    op: ctx.opName,
+    kind: "update",
+    summary: `Update ${ctx.markOf(room.id)} “${next.name}” (room: ${diff.join(", ")})`,
+    elementIds: [room.id],
     levelId: next.levelId,
   });
   ctx.changed = true;
@@ -1193,12 +1569,24 @@ function applyUpdateElement(op: UpdateElementOp, ctx: OpContext) {
     updateColumn(element, patch, targetLevel, ctx);
     return;
   }
+  if (element.type === "member") {
+    updateMember(element, patch, targetLevel, ctx);
+    return;
+  }
+  if (element.type === "component") {
+    updateComponent(element, patch, targetLevel, ctx);
+    return;
+  }
   if (element.type === "slab") {
     updateSlab(element, patch, targetLevel, ctx);
     return;
   }
   if (element.type === "roof") {
     updateRoof(element, patch, targetLevel, ctx);
+    return;
+  }
+  if (isRoom(element)) {
+    updateRoom(element, patch, targetLevel, ctx);
     return;
   }
   if (isOpening(element)) {
@@ -1293,6 +1681,12 @@ export function applyOps(
         break;
       case "add_column":
         applyAddColumn(op, context);
+        break;
+      case "add_member":
+        applyAddMember(op, context);
+        break;
+      case "add_component":
+        applyAddComponent(op, context);
         break;
       case "add_slab":
         applyAddSlab(op, context);

@@ -33,10 +33,14 @@ export default function Viewport({
         onSelect: (id) => cbRef.current.onSelect(id),
         onAddWall: (a, b) => cbRef.current.onAddWall(a, b),
         onAddColumn: (p) => cbRef.current.onAddColumn(p),
+        onAddMember: (a, b) => cbRef.current.onAddMember(a, b),
+        onAddComponent: (p) => cbRef.current.onAddComponent(p),
         onAddSlab: (pts) => cbRef.current.onAddSlab(pts),
         onAddOpening: (h, o) => cbRef.current.onAddOpening(h, o),
         onAddRun: (pts) => cbRef.current.onAddRun(pts),
         onAddDevice: (p, h) => cbRef.current.onAddDevice(p, h),
+        onContextMenu: (id, x, y) => cbRef.current.onContextMenu?.(id, x, y),
+        onAddSection: (cut) => cbRef.current.onAddSection?.(cut),
         onStatus: (t) => cbRef.current.onStatus(t),
       });
     } catch (e) {

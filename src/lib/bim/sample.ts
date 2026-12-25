@@ -9,6 +9,10 @@ export function emptyModel(): BimModel {
 export function sampleModel(): BimModel {
   const l1: Level = { id: uid("lvl-"), name: "Level 1", elevation: 0 };
   const l2: Level = { id: uid("lvl-"), name: "Level 2", elevation: 3 };
+  // The roof sits on its own level at the top of the level 2 walls (3.0 + 2.8):
+  // a roof on a storey level would start at that storey's floor and be
+  // swallowed by the walls it is meant to cover.
+  const lr: Level = { id: uid("lvl-"), name: "Roof", elevation: 5.8 };
   const els: BimElement[] = [];
 
   const wall = (
@@ -33,6 +37,10 @@ export function sampleModel(): BimModel {
   ) => {
     els.push({ id: uid("o-"), type, levelId, hostId, offset, width, height, sill });
   };
+  /** A named room: its name labels the region in every view and schedule. */
+  const room = (levelId: string, name: string, points: Vec2[]) => {
+    els.push({ id: uid("rm-"), type: "room", levelId, name, points });
+  };
 
   // ---- Level 1: 10 x 7 m footprint
   const south = wall(l1.id, [0, 0], [10, 0]);
@@ -51,6 +59,26 @@ export function sampleModel(): BimModel {
   opening(l1.id, west, "window", 3.5, 2.4, 1.5, 0.6);
   opening(l1.id, hall, "door", 2.2, 0.9, 2.1, 0);
   opening(l1.id, kitchen, "door", 2.5, 0.9, 2.1, 0);
+
+  // rooms on level 1: living room west of the hall wall, kitchen and bedroom east of it
+  room(l1.id, "Living room", [
+    [0, 0],
+    [5, 0],
+    [5, 7],
+    [0, 7],
+  ]);
+  room(l1.id, "Kitchen", [
+    [5, 0],
+    [10, 0],
+    [10, 4.5],
+    [5, 4.5],
+  ]);
+  room(l1.id, "Bedroom", [
+    [5, 4.5],
+    [10, 4.5],
+    [10, 7],
+    [5, 7],
+  ]);
 
   els.push({
     id: uid("s-"),
@@ -82,12 +110,39 @@ export function sampleModel(): BimModel {
       id: uid("c-"),
       type: "column",
       levelId: l1.id,
+      typeId: "pillar-concrete-300",
       position: [x, -2.1],
       width: 0.25,
       depth: 0.25,
       height: 2.8,
     });
+    // base plate under each porch post
+    els.push({
+      id: uid("j-"),
+      type: "component",
+      levelId: l1.id,
+      typeId: "joint-base-plate",
+      position: [x, -2.1],
+      rotation: 0,
+      elevation: 0,
+      width: 0.35,
+      depth: 0.35,
+      height: 0.02,
+    });
   }
+  // shallow arched beam across the porch, springing from the post tops
+  els.push({
+    id: uid("bm-"),
+    type: "member",
+    levelId: l1.id,
+    typeId: "beam-timber-75x200",
+    start: [0.9, -2.1],
+    end: [4.1, -2.1],
+    width: 0.075,
+    depth: 0.2,
+    elevation: 2.5,
+    rise: 0.35,
+  });
 
   // ---- Level 2: slab (top at 3.0 m) + a smaller upper volume
   els.push({
@@ -114,6 +169,20 @@ export function sampleModel(): BimModel {
   opening(l2.id, n2, "window", 7.5, 1.2, 1.2, 0.9);
   opening(l2.id, w2, "window", 2.5, 1.8, 1.4, 0.8);
   opening(l2.id, m2, "door", 2.5, 0.9, 2.1, 0);
+
+  // rooms on level 2: a bedroom either side of the partition
+  room(l2.id, "Bedroom 1", [
+    [0, 0],
+    [5, 0],
+    [5, 5],
+    [0, 5],
+  ]);
+  room(l2.id, "Bedroom 2", [
+    [5, 0],
+    [10, 0],
+    [10, 5],
+    [5, 5],
+  ]);
 
   // ---- services on level 1: electrical, plumbing and sewage
   const run = (
@@ -168,20 +237,20 @@ export function sampleModel(): BimModel {
   run("sewage", "pvc-dn110", [[4.3, 6.3], [4.3, -0.5]], 0.15, -0.015);
   run("sewage", "pvc-dn50", [[8.4, 6.1], [8.4, 4.9], [10.3, 4.9]], 0.15, -0.02);
 
-  // ---- roof on top of level 2 (hip roof with a 0.45 m eave overhang)
+  // ---- hip roof over the upper volume (0.45 m eave overhang)
   els.push({
     id: uid("r-"),
     type: "roof",
-    levelId: l2.id,
+    levelId: lr.id,
     points: [
-      [-0.2, -0.2],
-      [10.2, -0.2],
-      [10.2, 7.2],
-      [-0.2, 7.2],
+      [0, 0],
+      [10, 0],
+      [10, 5],
+      [0, 5],
     ],
     rise: 2.6,
     overhang: 0.45,
   });
 
-  return { levels: [l1, l2], elements: els };
+  return { levels: [l1, l2, lr], elements: els };
 }

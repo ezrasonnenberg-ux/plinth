@@ -31,6 +31,38 @@ export type BimOp =
       width?: number;
       depth?: number;
       height?: number;
+      /** Catalogue pillar (id, name or keyword); defaults to a concrete pillar. */
+      item?: string;
+    }
+  | {
+      op: "add_member";
+      key?: string;
+      level?: string;
+      start: Vec2;
+      end: Vec2;
+      /** Catalogue beam (id, name or keyword); defaults to a steel I-beam. */
+      item?: string;
+      width?: number;
+      depth?: number;
+      /** Soffit height above the level (m). */
+      elevation?: number;
+      /** Arc rise above the chord at mid-span (m); 0 / omitted = straight member. */
+      rise?: number;
+    }
+  | {
+      op: "add_component";
+      key?: string;
+      level?: string;
+      position: Vec2;
+      /** Catalogue joint / plate / bracket (id, name or keyword). */
+      item?: string;
+      /** Rotation about the vertical axis (radians). */
+      rotation?: number;
+      /** Base height above the level (m). */
+      elevation?: number;
+      width?: number;
+      depth?: number;
+      height?: number;
     }
   | { op: "add_slab"; key?: string; level?: string; points: Vec2[]; thickness?: number }
   | {
@@ -60,6 +92,8 @@ export type BimOp =
       z0: number;
       x1: number;
       z1: number;
+      /** Room name printed on labels, plans and schedules; defaults to "Room N". */
+      name?: string;
       height?: number;
       wallType?: string;
       slab?: boolean;

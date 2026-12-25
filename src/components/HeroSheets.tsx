@@ -1,11 +1,11 @@
 import { buildSheetSet } from "@/lib/bim/drawings";
 import type { Sheet, SheetKind } from "@/lib/bim/drawings/types";
 import { sheetSvgBody } from "@/lib/bim/drawings/svg";
-import { sampleModel } from "@/lib/bim/sample";
+import { buildTemplate } from "@/lib/bim/templates";
 
 /**
  * Hero artwork made from the product's own output: real drawing sheets
- * generated server-side from the sample house by the same generators the
+ * generated server-side from the showcase house by the same generators the
  * editor uses. No screenshots and no client-side code.
  */
 
@@ -26,11 +26,14 @@ function SheetSvg({ sheet }: { sheet: Sheet }) {
 }
 
 export default function HeroSheets() {
-  const set = buildSheetSet(sampleModel(), { projectName: "Sample house" });
+  const model = buildTemplate("showcase");
+  if (!model) return null;
+  const set = buildSheetSet(model, { projectName: "Showcase house" });
   const front = pick(set.sheets, "plan", "A-101") ?? set.sheets[0];
   if (!front) return null;
   const section = pick(set.sheets, "section", "A-201");
-  const elevation = pick(set.sheets, "elevation", "A-301");
+  // The north elevation carries the porch, so it reads as a house rather than a wall.
+  const elevation = pick(set.sheets, "elevation", "A-302");
 
   return (
     <figure className="relative mx-auto w-full max-w-lg lg:max-w-none">

@@ -7,6 +7,10 @@ out/
 
 # typescript incremental build info
 tsconfig.tsbuildinfo
+*.tsbuildinfo
+
+# python virtualenvs
+.venv/
 
 # local env files
 .env

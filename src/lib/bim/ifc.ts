@@ -1,15 +1,18 @@
-import type { BimModel, OpeningEl, Vec2, WallEl } from "./types";
+import type { BimModel, MemberEl, OpeningEl, Vec2, WallEl } from "./types";
 import {
   computeMarks,
   isColumn,
-  isOpening,
+  isComponent,
+  isMember,
   isRoof,
   isSlab,
   isWall,
+  itemTypeOf,
   wallTypeOf,
 } from "./types";
 import {
   layoutOpenings,
+  memberArc,
   openingBox,
   openingsByHost,
   offsetPolygon,
@@ -27,7 +30,9 @@ import {
  * and windows filling them (RelVoidsElement / RelFillElement), which is what
  * makes the file behave like a real BIM model in any IFC-compatible tool.
  *
- * Attribute lists were verified against the IFC4 schema with IfcOpenShell.
+ * Attribute lists were verified against the IFC4 schema with IfcOpenShell:
+ * exported files load as IFC4 and validate with no issues (schema checks plus
+ * express rules, including the placement, unit and closed-shell constraints).
  */
 
 const B64 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
@@ -63,6 +68,15 @@ function ifcGuid(seed: string): string {
 
 const num = (v: number) => (Math.abs(v) < 1e-9 ? 0 : v).toFixed(6);
 const q = (v: string) => `'${v.replace(/'/g, "''")}'`;
+
+/**
+ * IFC direction for a unit vector in plan coordinates. Plan (x, z) maps to IFC
+ * (X, Y) with height on Z, so a plan direction (ux, uz) is written (ux, uz, 0):
+ * horizontal, and perpendicular to the vertical axis a placement uses as its
+ * local Z. (Writing it as (ux, 0, uz) made every wall running along z point
+ * straight up, giving a degenerate axis/ref-direction pair.)
+ */
+const planDir = (ux: number, uz: number) => `(${num(ux)},${num(uz)},0.)`;
 
 class Writer {
   private lines: string[] = [];
@@ -101,13 +115,19 @@ export function modelToIfc(model: BimModel, projectName: string): string {
   const org = w.e("IFCORGANIZATION", `$,'Plinth',$,$,$`);
   const pao = w.e("IFCPERSONANDORGANIZATION", `#${person},#${org},$`);
   const app = w.e("IFCAPPLICATION", `#${org},'1.0','Plinth','PLINTH'`);
-  const oh = w.e("IFCOWNERHISTORY", `#${pao},#${app},$,.ADDED.,$,$,$,${stamp}`);
+  // ChangeAction ADDED requires a LastModifiedDate (IfcOwnerHistory WHERE rule).
+  const oh = w.e(
+    "IFCOWNERHISTORY",
+    `#${pao},#${app},$,.ADDED.,${stamp},$,$,${stamp}`,
+  );
 
+  // IfcSIUnit re-declares Dimensions as DERIVED, so "*" is the correct wildcard.
   const uLen = w.e("IFCSIUNIT", `*,.LENGTHUNIT.,$,.METRE.`);
   const uAng = w.e("IFCSIUNIT", `*,.PLANEANGLEUNIT.,$,.RADIAN.`);
   const uArea = w.e("IFCSIUNIT", `*,.AREAUNIT.,$,.SQUARE_METRE.`);
   const uVol = w.e("IFCSIUNIT", `*,.VOLUMEUNIT.,$,.CUBIC_METRE.`);
-  const units = w.e("IFCUNITASSIGNMENT", `((#${uLen},#${uAng},#${uArea},#${uVol}))`);
+  // Units is a SET [1:?] OF IfcUnit: one aggregate level, not two.
+  const units = w.e("IFCUNITASSIGNMENT", `(#${uLen},#${uAng},#${uArea},#${uVol})`);
 
   const p0 = w.e("IFCCARTESIANPOINT", `(0.,0.,0.)`);
   const zDir = w.e("IFCDIRECTION", `(0.,0.,1.)`);
@@ -169,6 +189,22 @@ export function modelToIfc(model: BimModel, projectName: string): string {
     return w.e("IFCLOCALPLACEMENT", `#${storeyPlacement.get(levelId)!},#${ax}`);
   };
 
+  /** Placement with a tilted local frame: `axis` is local Z, `refDir` local X. */
+  const placePose = (
+    levelId: string,
+    x: number,
+    y: number,
+    z: number,
+    axis: string,
+    refDir: string,
+  ) => {
+    const pt = w.e("IFCCARTESIANPOINT", `(${num(x)},${num(y)},${num(z)})`);
+    const axId = w.e("IFCDIRECTION", axis);
+    const rdId = w.e("IFCDIRECTION", refDir);
+    const ax = w.e("IFCAXIS2PLACEMENT3D", `#${pt},#${axId},#${rdId}`);
+    return w.e("IFCLOCALPLACEMENT", `#${storeyPlacement.get(levelId)!},#${ax}`);
+  };
+
   const shapeOf = (profileId: number, depth: number, dirId: number) => {
     const solid = w.e(
       "IFCEXTRUDEDAREASOLID",
@@ -180,6 +216,9 @@ export function modelToIfc(model: BimModel, projectName: string): string {
 
   const rectProfile = (width: number, depth: number) =>
     w.e("IFCRECTANGLEPROFILEDEF", `.AREA.,$,$,${num(width)},${num(depth)}`);
+
+  const circleProfile = (diameter: number) =>
+    w.e("IFCCIRCLEPROFILEDEF", `.AREA.,$,$,${num(Math.max(diameter, 0.01) / 2)}`);
 
   function writeOpening(
     o: OpeningEl,
@@ -195,7 +234,7 @@ export function modelToIfc(model: BimModel, projectName: string): string {
     if (h < 0.1 || o.width < 0.1) return;
     const cx = wall.start[0] + ux * o.offset;
     const cz = wall.start[1] + uz * o.offset;
-    const ref = `(${num(ux)},0.,${num(uz)})`;
+    const ref = planDir(ux, uz);
 
     // the void: cuts right through the wall
     const openPl = placeAt(levelId, cx, cz, sill, ref);
@@ -286,6 +325,86 @@ export function modelToIfc(model: BimModel, projectName: string): string {
     return w.e("IFCPRODUCTDEFINITIONSHAPE", `$,$,(#${rep})`);
   }
 
+  /**
+   * Arched member as an IFCFACETEDBREP: the rectangular section swept along the
+   * arc stations. Local frame of the placement: X along the chord from its start
+   * (RefDirection = chord), Y across the member, Z up from the soffit.
+   */
+  function archedMemberShape(m: MemberEl): number | null {
+    const arc = memberArc(m.start, m.end, m.rise);
+    if (!arc) return null;
+    const half = arc.chord / 2;
+    const sign = arc.rise < 0 ? -1 : 1;
+    const centreY = -(arc.radius - Math.abs(arc.rise));
+    const steps = Math.min(48, Math.max(6, Math.ceil((arc.halfAngle * 2) / (Math.PI / 18))));
+    const stations: { x: number; y: number; nx: number; ny: number }[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const phi = -arc.halfAngle + (2 * arc.halfAngle * i) / steps;
+      stations.push({
+        x: half + arc.radius * Math.sin(phi),
+        y: sign * (centreY + arc.radius * Math.cos(phi)),
+        nx: Math.sin(phi),
+        ny: sign * Math.cos(phi),
+      });
+    }
+    const wHalf = m.width / 2;
+    const ringOf = (s: (typeof stations)[number]): Pt3[] => {
+      const topX = s.x + s.nx * m.depth;
+      const topZ = s.y + s.ny * m.depth;
+      return [
+        [s.x, -wHalf, s.y],
+        [topX, -wHalf, topZ],
+        [topX, wHalf, topZ],
+        [s.x, wHalf, s.y],
+      ];
+    };
+    const centreOf = (s: (typeof stations)[number]): Pt3 => [
+      s.x + s.nx * (m.depth / 2),
+      0,
+      s.y + s.ny * (m.depth / 2),
+    ];
+    const between = (a: Pt3, b: Pt3, t: number): Pt3 => [
+      a[0] + (b[0] - a[0]) * t,
+      a[1] + (b[1] - a[1]) * t,
+      a[2] + (b[2] - a[2]) * t,
+    ];
+    const faces: number[] = [];
+    const addQuad = (corners: Pt3[], interior: Pt3) => {
+      const [a, b, d] = corners;
+      const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+      const vx = d[0] - a[0], vy = d[1] - a[1], vz = d[2] - a[2];
+      const nx = uy * vz - uz * vy;
+      const ny = uz * vx - ux * vz;
+      const nz = ux * vy - uy * vx;
+      const fc: Pt3 = [
+        corners.reduce((t, c) => t + c[0], 0) / corners.length,
+        corners.reduce((t, c) => t + c[1], 0) / corners.length,
+        corners.reduce((t, c) => t + c[2], 0) / corners.length,
+      ];
+      const dot = nx * (fc[0] - interior[0]) + ny * (fc[1] - interior[1]) + nz * (fc[2] - interior[2]);
+      const order = dot >= 0 ? corners : [...corners].reverse();
+      const ids = order.map((p) => w.e("IFCCARTESIANPOINT", `(${num(p[0])},${num(p[1])},${num(p[2])})`));
+      const loop = w.e("IFCPOLYLOOP", `(${ids.map((i) => `#${i}`).join(",")})`);
+      const bound = w.e("IFCFACEBOUND", `#${loop},.T.`);
+      faces.push(w.e("IFCFACE", `(#${bound})`));
+    };
+    const rings = stations.map(ringOf);
+    for (let i = 0; i + 1 < rings.length; i++) {
+      const inside = between(centreOf(stations[i]), centreOf(stations[i + 1]), 0.5);
+      for (let j = 0; j < 4; j++) {
+        const k = (j + 1) % 4;
+        addQuad([rings[i][j], rings[i][k], rings[i + 1][k], rings[i + 1][j]], inside);
+      }
+    }
+    const last = stations.length - 1;
+    addQuad(rings[0], between(centreOf(stations[0]), centreOf(stations[1]), 0.5));
+    addQuad(rings[last], between(centreOf(stations[last]), centreOf(stations[last - 1]), 0.5));
+    const shell = w.e("IFCCLOSEDSHELL", `(${faces.map((f) => `#${f}`).join(",")})`);
+    const brep = w.e("IFCFACETEDBREP", `#${shell}`);
+    const rep = w.e("IFCSHAPEREPRESENTATION", `#${ctx},'Body','Brep',(#${brep})`);
+    return w.e("IFCPRODUCTDEFINITIONSHAPE", `$,$,(#${rep})`);
+  }
+
   // ---------------------------------------------------------------- elements
   for (const lv of levels) {
     const walls = model.elements.filter((e): e is WallEl => isWall(e) && e.levelId === lv.id);
@@ -301,12 +420,16 @@ export function modelToIfc(model: BimModel, projectName: string): string {
         const [e0, e1] = wallExtensions(el, walls);
         const L = len + e0 + e1;
         if (L < 0.01 || el.height <= 0.01) continue;
+        // IfcRectangleProfileDef is centred on its placement, so the wall sits
+        // at its own mid-length: that puts the body over [start - e0, start -
+        // e0 + L], the same span the openings below are offset against.
+        const mid = L / 2 - e0;
         const pl = placeAt(
           lv.id,
-          el.start[0] - ux * e0,
-          el.start[1] - uz * e0,
+          el.start[0] + ux * mid,
+          el.start[1] + uz * mid,
           0,
-          `(${num(ux)},0.,${num(uz)})`,
+          planDir(ux, uz),
         );
         const pds = shapeOf(rectProfile(L, t), el.height, zDir);
         const id = w.e(
@@ -319,11 +442,77 @@ export function modelToIfc(model: BimModel, projectName: string): string {
         }
       } else if (isColumn(el)) {
         if (el.width <= 0.01 || el.depth <= 0.01 || el.height <= 0.01) continue;
+        const pillar = itemTypeOf(el, "pillar");
         const pl = placeAt(lv.id, el.position[0], el.position[1], 0);
-        const pds = shapeOf(rectProfile(el.width, el.depth), el.height, zDir);
+        const prof =
+          pillar.shape === "round"
+            ? circleProfile(Math.min(el.width, el.depth))
+            : rectProfile(el.width, el.depth);
+        const pds = shapeOf(prof, el.height, zDir);
         const id = w.e(
           "IFCCOLUMN",
           `${ifcGuid(el.id)},#${oh},${q(mark)},$,$,#${pl},#${pds},${q(el.id)},.COLUMN.`,
+        );
+        push(id);
+      } else if (isMember(el)) {
+        if (el.width <= 0.01 || el.depth <= 0.01) continue;
+        const dx = el.end[0] - el.start[0];
+        const dz = el.end[1] - el.start[1];
+        const chord = Math.hypot(dx, dz);
+        if (chord < 0.02) continue;
+        const ux = dx / chord;
+        const uz = dz / chord;
+        const ref = planDir(ux, uz);
+        let pl: number;
+        let pds: number;
+        if (memberArc(el.start, el.end, el.rise)) {
+          // Swept true arc: placement local X along the chord, Z up from the soffit.
+          pl = placeAt(lv.id, el.start[0], el.start[1], el.elevation, ref);
+          const brep = archedMemberShape(el);
+          if (brep === null) continue;
+          pds = brep;
+        } else {
+          // Straight member: profile across the chord, extruded along it.
+          const beam = itemTypeOf(el, "beam");
+          pl = placePose(
+            lv.id,
+            el.start[0],
+            el.start[1],
+            el.elevation + el.depth / 2,
+            ref,
+            `(0.,0.,1.)`,
+          );
+          const prof =
+            beam.shape === "round"
+              ? circleProfile(Math.min(el.width, el.depth))
+              : rectProfile(el.depth, el.width);
+          pds = shapeOf(prof, chord, zDir);
+        }
+        const id = w.e(
+          "IFCBEAM",
+          `${ifcGuid(el.id)},#${oh},${q(mark)},$,$,#${pl},#${pds},${q(el.id)},.BEAM.`,
+        );
+        push(id);
+      } else if (isComponent(el)) {
+        if (el.width <= 0.01 || el.depth <= 0.01 || el.height <= 0.01) continue;
+        const joint = itemTypeOf(el, "joint");
+        const cos = Math.cos(el.rotation);
+        const sin = Math.sin(el.rotation);
+        const pl = placeAt(
+          lv.id,
+          el.position[0],
+          el.position[1],
+          el.elevation,
+          `(${num(cos)},${num(-sin)},0.)`,
+        );
+        const prof =
+          joint.shape === "round"
+            ? circleProfile(Math.min(el.width, el.depth))
+            : rectProfile(el.width, el.depth);
+        const pds = shapeOf(prof, el.height, zDir);
+        const id = w.e(
+          "IFCDISCRETEACCESSORY",
+          `${ifcGuid(el.id)},#${oh},${q(mark)},$,$,#${pl},#${pds},${q(el.id)},$`,
         );
         push(id);
       } else if (isSlab(el)) {

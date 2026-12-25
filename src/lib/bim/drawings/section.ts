@@ -1,7 +1,39 @@
-import type { BimElement, BimModel, Level, RoofEl, SlabEl, Vec2, WallEl } from "../types";
-import { isColumn, isRoof, isSlab, isWall, wallTypeOf } from "../types";
-import { layoutOpenings, openingBox, openingsByHost, polygonCentroid, wallVector } from "../rules";
-import { modelBounds, planeCrossings, roofEaves, roofHeightAt, verticalRange } from "./footprint";
+import type {
+  BimElement,
+  BimModel,
+  ComponentEl,
+  Level,
+  MemberEl,
+  RoofEl,
+  SlabEl,
+  Vec2,
+  WallEl,
+} from "../types";
+import {
+  isColumn,
+  isComponent,
+  isMember,
+  isRoof,
+  isSlab,
+  isWall,
+  wallTypeOf,
+} from "../types";
+import {
+  layoutOpenings,
+  memberArc,
+  openingBox,
+  openingsByHost,
+  polygonCentroid,
+  wallVector,
+} from "../rules";
+import {
+  componentQuad,
+  modelBounds,
+  planeCrossings,
+  roofEaves,
+  roofHeightAt,
+  verticalRange,
+} from "./footprint";
 import { elevLabel } from "./paper";
 import {
   DRAW_AREA,
@@ -251,6 +283,107 @@ export function drawOrtho(model: BimModel, spec: OrthoSpec, opts: OrthoOptions =
             width: 0.32,
           }),
         ),
+    });
+  }
+
+  // ---- members: beams and arched members, poché where the plane crosses
+  for (const el of model.elements) {
+    if (!isMember(el)) continue;
+    const m: MemberEl = el;
+    const base = baseOf(m);
+    const dx = m.end[0] - m.start[0];
+    const dz = m.end[1] - m.start[1];
+    const chord = Math.hypot(dx, dz);
+    if (chord < 0.02) continue;
+    const arc = memberArc(m.start, m.end, m.rise);
+    // Height of the axis above the soffit datum at chord fraction t (0 at the ends).
+    const lift = (t: number) => {
+      if (!arc) return 0;
+      const x = (t - 0.5) * chord;
+      const h =
+        Math.sqrt(Math.max(0, arc.radius * arc.radius - x * x)) -
+        (arc.radius - Math.abs(arc.rise));
+      return arc.rise < 0 ? -h : h;
+    };
+    const d0 = (spec.axis === "x" ? m.start[1] : m.start[0]) - spec.at;
+    const d1 = (spec.axis === "x" ? m.end[1] : m.end[0]) - spec.at;
+    const across = spec.axis === "x" ? dz / chord : dx / chord;
+    if (Math.abs(across) >= 0.3 && d0 * d1 <= 0 && Math.abs(d1 - d0) > 1e-6) {
+      const t = -d0 / (d1 - d0);
+      const hit: Vec2 = [m.start[0] + dx * t, m.start[1] + dz * t];
+      const uCut = proj.u(hit);
+      const wCut = m.width / Math.abs(across);
+      const lo = base + m.elevation + lift(t);
+      see(uCut - wCut / 2);
+      see(uCut + wCut / 2);
+      cut.push((p, view) =>
+        p.push(
+          rectUV(view, uCut - wCut / 2, lo + m.depth, uCut + wCut / 2, lo, {
+            fill: POCHE,
+            role: "cut",
+            width: 0.55,
+          }),
+        ),
+      );
+      continue;
+    }
+    const uA = proj.u(m.start);
+    const uB = proj.u(m.end);
+    const mid: Vec2 = [(m.start[0] + m.end[0]) / 2, (m.start[1] + m.end[1]) / 2];
+    const depth = proj.depth(mid);
+    if (depth <= 0) continue;
+    see(Math.min(uA, uB));
+    see(Math.max(uA, uB));
+    const steps = arc ? 20 : 1;
+    const bot: { u: number; y: number }[] = [];
+    const top: { u: number; y: number }[] = [];
+    for (let k = 0; k <= steps; k++) {
+      const t = k / steps;
+      const u = proj.u([m.start[0] + dx * t, m.start[1] + dz * t]);
+      const y = base + m.elevation + lift(t);
+      bot.push({ u, y });
+      top.push({ u, y: y + m.depth });
+    }
+    beyond.push({
+      depth,
+      draw: (p, view) => {
+        const pts: Pt[] = [
+          ...bot.map((q) => view.at(q.u, q.y)),
+          ...[...top].reverse().map((q) => view.at(q.u, q.y)),
+        ];
+        p.push(polygon(pts, { fill: PAPER, role: "line", width: 0.32 }));
+      },
+    });
+  }
+
+  // ---- point items (plates, cleats, brackets): a box at the joint
+  for (const el of model.elements) {
+    if (!isComponent(el)) continue;
+    const c: ComponentEl = el;
+    const base = baseOf(c);
+    const quad = componentQuad(c);
+    const us = quad.map(proj.u);
+    const a = Math.min(...us);
+    const b = Math.max(...us);
+    const ds = quad.map(proj.depth);
+    const lo = base + c.elevation;
+    const hi = lo + c.height;
+    if (ds.some((d) => d > 0) && ds.some((d) => d < 0)) {
+      see(a);
+      see(b);
+      cut.push((p, view) =>
+        p.push(rectUV(view, a, hi, b, lo, { fill: POCHE, role: "cut", width: 0.5 })),
+      );
+      continue;
+    }
+    const depth = proj.depth([c.position[0], c.position[1]]);
+    if (depth <= 0) continue;
+    see(a);
+    see(b);
+    beyond.push({
+      depth,
+      draw: (p, view) =>
+        p.push(rectUV(view, a, hi, b, lo, { fill: PAPER, role: "line", width: 0.32 })),
     });
   }
 

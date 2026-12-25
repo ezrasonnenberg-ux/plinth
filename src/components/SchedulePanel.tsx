@@ -24,6 +24,7 @@ export default function SchedulePanel({
     ["Floor area", `${s.slabArea.toFixed(1)} m²`],
     ["Slab volume", `${s.slabVolume.toFixed(2)} m³`],
     ["Openings", `${s.doors + s.windows}`],
+    ["Rooms", s.rooms > 0 ? `${s.rooms} · ${s.roomArea.toFixed(1)} m²` : "–"],
   ];
 
   return (
@@ -58,7 +59,7 @@ export default function SchedulePanel({
         </div>
       </div>
       <div className="flex-1 space-y-5 overflow-auto p-4">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
           {kpis.map(([k, v]) => (
             <div key={k} className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
               <p className="text-[11px] uppercase tracking-wider text-slate-400">{k}</p>

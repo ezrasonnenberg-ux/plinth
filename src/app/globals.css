@@ -1,5 +1,15 @@
 @import "tailwindcss";
 
+/* One surface palette for the whole site, so every band agrees:
+   – ink   (#020617, slate-950)  the home-page surface: hero, workspace, features, why, footer
+   – paper (#f8fafc, slate-50)   drawing paper on the ink surface (sheets, plan previews) and
+                                  the page background of the 404 and error screens
+   Accents stay on Tailwind's blue scale (blue-600 primary, blue-300 on ink). */
+@theme {
+  --color-ink: #020617;
+  --color-paper: #f8fafc;
+}
+
 html {
   scroll-behavior: smooth;
 }

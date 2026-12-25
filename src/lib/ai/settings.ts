@@ -113,6 +113,7 @@ export const DEFAULT_SETTINGS: StoredSettings = {
 
 export const SUGGESTIONS = [
   "Add a 4 × 3 m room in the corner with a door",
+  "Add a 2 × 2 m bathroom named Bathroom",
   "Make all walls on the active level 2.8 m high",
   "Add a 1.8 m window in the middle of the longest wall",
   "Add a column at each corner of the building",
