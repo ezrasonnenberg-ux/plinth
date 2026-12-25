@@ -1,5 +1,10 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
+import { GTAOPass } from "three/examples/jsm/postprocessing/GTAOPass.js";
+import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import type {
   BimModel,
   CameraView,
@@ -8,6 +13,7 @@ import type {
   LevelMode,
   MemberEl,
   OpeningEl,
+  RenderStyle,
   SectionAxis,
   SectionCut,
   ServiceRunEl,
@@ -63,6 +69,7 @@ import {
   disposeObject,
   materialFor,
 } from "./geometry";
+import { getTextureSet } from "./textures";
 import { uid } from "./id";
 
 /**
@@ -110,6 +117,12 @@ export interface EngineState {
   hiddenIds: string[];
   /** Room name labels floating in the scene (editor-local toggle). */
   showLabels: boolean;
+  /** 3D finish style: "rendered" (IBL, sky, AO, PBR) or "drafting" (crisp CAD edges). */
+  renderStyle?: RenderStyle;
+  /** Time of day in decimal hours (6..19) driving the sun angle and warmth. */
+  sunTime?: number;
+  /** Earthy colour hex applied to default exterior walls (`brick-300`). */
+  buildingColor?: string;
   /** A saved camera to restore; applied once per nonce. */
   restoreView?: { nonce: number; view: CameraView } | null;
 }
@@ -205,7 +218,19 @@ export class BimEngine {
   private ortho: THREE.OrthographicCamera;
   private camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
   private controls: OrbitControls;
+  private hemi: THREE.HemisphereLight;
   private sun: THREE.DirectionalLight;
+  private rim: THREE.DirectionalLight;
+  private envMap: THREE.Texture | null = null;
+  private envRT: THREE.WebGLRenderTarget | null = null;
+  private pmrem: THREE.PMREMGenerator | null = null;
+  private sky: THREE.Mesh;
+  private skyUniforms: { topColor: { value: THREE.Color }; horizonColor: { value: THREE.Color } };
+  private fog = new THREE.Fog("#e3ecf5", 55, 195);
+  private composer: EffectComposer | null = null;
+  private gtaoPass: GTAOPass | null = null;
+  private renderStyle: RenderStyle = "rendered";
+  private sunTime = 14.5;
   private root = new THREE.Group();
   private overlay = new THREE.Group();
   /** Room name billboards – annotation, so a separate group from the model. */
@@ -216,6 +241,7 @@ export class BimEngine {
   >();
   private grid: THREE.GridHelper;
   private ground: THREE.Mesh;
+  private renderedGround: THREE.Mesh;
 
   private marker: THREE.Mesh;
   private wallGhost: THREE.Mesh;
@@ -296,8 +322,11 @@ export class BimEngine {
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.baseDpr = Math.min(window.devicePixelRatio || 1, 2);
     this.renderer.setPixelRatio(this.baseDpr);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.04;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     // Section cuts are applied per material (see applyVisuals) so services can
     // stay visible above the plan-view cut.
     this.renderer.localClippingEnabled = true;
@@ -307,9 +336,58 @@ export class BimEngine {
     canvas.style.touchAction = "none";
     container.appendChild(canvas);
 
-    this.scene.background = new THREE.Color("#eef1f6");
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xaab3c2, 1.05));
-    this.sun = new THREE.DirectionalLight(0xffffff, 1.9);
+    // Procedural IBL environment so glass, brass, steel and grazing wall angles
+    // pick up realistic soft bounce light with zero external assets.
+    try {
+      this.pmrem = new THREE.PMREMGenerator(this.renderer);
+      const roomEnv = new RoomEnvironment();
+      this.envRT = this.pmrem.fromScene(roomEnv, 0.04);
+      this.envMap = this.envRT.texture;
+      roomEnv.dispose();
+    } catch {
+      this.envMap = null;
+    }
+
+    // Sky gradient dome (visible in 3D rendered mode)
+    this.skyUniforms = {
+      topColor: { value: new THREE.Color("#7fb0e0") },
+      horizonColor: { value: new THREE.Color("#e8eff6") },
+    };
+    this.sky = new THREE.Mesh(
+      new THREE.SphereGeometry(260, 24, 16),
+      new THREE.ShaderMaterial({
+        uniforms: this.skyUniforms,
+        vertexShader: `
+          varying vec3 vWorldPos;
+          void main() {
+            vec4 wp = modelMatrix * vec4(position, 1.0);
+            vWorldPos = wp.xyz;
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 topColor;
+          uniform vec3 horizonColor;
+          varying vec3 vWorldPos;
+          void main() {
+            float h = clamp(normalize(vWorldPos).y, 0.0, 1.0);
+            float t = pow(h, 0.55);
+            gl_FragColor = vec4(mix(horizonColor, topColor, t), 1.0);
+          }
+        `,
+        side: THREE.BackSide,
+        depthWrite: false,
+        fog: false,
+      }),
+    );
+    this.sky.raycast = () => {};
+    this.scene.add(this.sky);
+
+    this.scene.background = new THREE.Color("#e8eff6");
+    this.hemi = new THREE.HemisphereLight(0xdce9f8, 0xb8ad9c, 0.92);
+    this.scene.add(this.hemi);
+
+    this.sun = new THREE.DirectionalLight(0xfff1d6, 2.35);
     this.sun.position.set(17, 20, 11);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.set(2048, 2048);
@@ -321,11 +399,18 @@ export class BimEngine {
     sc.near = 1;
     sc.far = 90;
     sc.updateProjectionMatrix();
-    this.sun.shadow.bias = -0.0004;
-    this.sun.shadow.normalBias = 0.06;
+    this.sun.shadow.bias = -0.00035;
+    this.sun.shadow.normalBias = 0.04;
+    this.sun.shadow.radius = 2.5;
     this.sun.target.position.set(5, 0, 3);
     this.scene.add(this.sun, this.sun.target);
 
+    // Subtle cool rim/fill from the opposite side so shadow faces retain form
+    this.rim = new THREE.DirectionalLight(0xc7dcf5, 0.45);
+    this.rim.position.set(-16, 10, -14);
+    this.scene.add(this.rim);
+
+    // Drafting ground (shadow catcher only)
     this.ground = new THREE.Mesh(
       new THREE.PlaneGeometry(600, 600),
       new THREE.ShadowMaterial({ opacity: 0.14 }),
@@ -336,9 +421,29 @@ export class BimEngine {
     this.ground.raycast = () => {};
     this.scene.add(this.ground);
 
+    // Rendered architectural site ground (matte textured plane fading into fog)
+    const groundTex = getTextureSet("ground");
+    this.renderedGround = new THREE.Mesh(
+      new THREE.PlaneGeometry(500, 500),
+      new THREE.MeshStandardMaterial({
+        color: groundTex ? "#ffffff" : "#d5dccb",
+        map: groundTex?.map ?? null,
+        bumpMap: groundTex?.bumpMap ?? null,
+        bumpScale: groundTex?.bumpScale ?? 0,
+        roughnessMap: groundTex?.roughnessMap ?? null,
+        roughness: 0.96,
+        metalness: 0,
+      }),
+    );
+    this.renderedGround.rotation.x = -Math.PI / 2;
+    this.renderedGround.position.y = -0.025;
+    this.renderedGround.receiveShadow = true;
+    this.renderedGround.raycast = () => {};
+    this.scene.add(this.renderedGround);
+
     this.grid = new THREE.GridHelper(120, 120, 0x8b95a5, 0xcbd2dc);
     (this.grid.material as THREE.Material).transparent = true;
-    (this.grid.material as THREE.Material).opacity = 0.7;
+    (this.grid.material as THREE.Material).opacity = 0.2;
     this.grid.raycast = () => {};
     this.scene.add(this.grid);
 
@@ -431,6 +536,8 @@ export class BimEngine {
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
+    this.initPostProcessing();
+    this.applyAtmosphere();
     this.resize();
     this.loop();
   }
@@ -446,13 +553,25 @@ export class BimEngine {
     const toolChanged = !prev || prev.tool !== state.tool || prev.activeLevelId !== state.activeLevelId;
     if (toolChanged) this.cancelDrawing();
 
+    const nextStyle: RenderStyle = state.renderStyle ?? "rendered";
+    const nextSun = state.sunTime ?? 14.5;
+    const atmosphereChanged =
+      !prev ||
+      nextStyle !== this.renderStyle ||
+      Math.abs(nextSun - this.sunTime) > 1e-4 ||
+      prev.viewMode !== state.viewMode;
+    this.renderStyle = nextStyle;
+    this.sunTime = nextSun;
+
     if (!prev || prev.viewMode !== state.viewMode) this.applyViewMode(state.viewMode);
+
+    if (atmosphereChanged) this.applyAtmosphere();
 
     const level = this.level();
     this.grid.position.y = (level?.elevation ?? 0) - 0.01;
 
     this.syncSections();
-    this.applyVisuals();
+    this.applyVisuals(atmosphereChanged);
     this.syncLabels();
 
     if (state.restoreView && state.restoreView.nonce !== this.restoredNonce) {
@@ -504,7 +623,8 @@ export class BimEngine {
     const size = box.getSize(new THREE.Vector3());
 
     this.sun.target.position.set(center.x, 0, center.z);
-    this.sun.position.set(center.x + 17, 20, center.z + 11);
+    this.updateSunPosition();
+    this.fitSunShadow();
 
     let goal: CameraGoal;
     if (this.viewMode === "plan") {
@@ -598,12 +718,132 @@ export class BimEngine {
     disposeObject(this.overlay);
     disposeObject(this.grid);
     disposeObject(this.ground);
+    disposeObject(this.renderedGround);
+    disposeObject(this.sky);
+    this.gtaoPass?.dispose?.();
+    this.composer?.dispose?.();
+    this.envRT?.dispose();
+    this.pmrem?.dispose();
     this.entries.clear();
     this.renderer.dispose();
     canvas.remove();
   }
 
   // ------------------------------------------------------------------ internals
+
+  private initPostProcessing() {
+    try {
+      const w = Math.max(1, this.container.clientWidth);
+      const h = Math.max(1, this.container.clientHeight);
+      const composer = new EffectComposer(this.renderer);
+      composer.setPixelRatio(this.baseDpr);
+      composer.setSize(w, h);
+      composer.addPass(new RenderPass(this.scene, this.persp));
+
+      const gtao = new GTAOPass(this.scene, this.persp, w, h);
+      gtao.output = GTAOPass.OUTPUT.Default;
+      gtao.updateGtaoMaterial({
+        radius: 0.45,
+        distanceExponent: 1.5,
+        thickness: 1.2,
+        scale: 1.0,
+        samples: 12,
+      });
+      gtao.blendIntensity = 0.65;
+      composer.addPass(gtao);
+      composer.addPass(new OutputPass());
+
+      this.composer = composer;
+      this.gtaoPass = gtao;
+    } catch {
+      this.composer = null;
+      this.gtaoPass = null;
+    }
+  }
+
+  private isRendered3d(): boolean {
+    return this.viewMode === "3d" && this.renderStyle === "rendered";
+  }
+
+  /** Sun direction & colour warmth driven by `sunTime` (6..19 hours). */
+  private updateSunPosition() {
+    const t = THREE.MathUtils.clamp(this.sunTime, 6, 19);
+    const frac = (t - 6) / 13; // 0 = sunrise, 0.5 = solar noon, 1 = sunset
+    const azimuth = THREE.MathUtils.lerp(-Math.PI * 0.62, Math.PI * 0.62, frac);
+    const elevation = THREE.MathUtils.degToRad(14 + Math.sin(frac * Math.PI) * 52);
+    const radius = 38;
+    const target = this.sun.target.position;
+    this.sun.position.set(
+      target.x + Math.sin(azimuth) * Math.cos(elevation) * radius,
+      Math.max(5, Math.sin(elevation) * radius),
+      target.z + Math.cos(azimuth) * Math.cos(elevation) * radius,
+    );
+    const low = Math.max(0, 1 - Math.sin(frac * Math.PI) * 1.35);
+    if (this.isRendered3d()) {
+      const noonSun = new THREE.Color("#fff5e4");
+      const warmSun = new THREE.Color("#ffd09c");
+      this.sun.color.copy(noonSun).lerp(warmSun, low * 0.75);
+      this.sun.intensity = THREE.MathUtils.lerp(2.4, 1.85, low * 0.6);
+
+      const noonTop = new THREE.Color("#7fb0e0");
+      const goldenTop = new THREE.Color("#6b87b8");
+      const noonHorizon = new THREE.Color("#e8eff6");
+      const goldenHorizon = new THREE.Color("#f3dfd0");
+      this.skyUniforms.topColor.value.copy(noonTop).lerp(goldenTop, low * 0.65);
+      this.skyUniforms.horizonColor.value.copy(noonHorizon).lerp(goldenHorizon, low * 0.7);
+      this.fog.color.copy(this.skyUniforms.horizonColor.value);
+      this.scene.background = this.skyUniforms.horizonColor.value;
+    } else {
+      this.sun.color.setHex(0xffffff);
+      this.sun.intensity = 1.9;
+    }
+  }
+
+  /** Tightly fit the directional shadow frustum to the model bounds for crisp contact shadows. */
+  private fitSunShadow() {
+    const center = this.bounds.getCenter(new THREE.Vector3());
+    const size = this.bounds.getSize(new THREE.Vector3());
+    const extent = THREE.MathUtils.clamp(Math.max(size.x, size.z, size.y) * 0.9 + 6, 12, 48);
+    this.sun.target.position.set(center.x, 0, center.z);
+    const sc = this.sun.shadow.camera;
+    sc.left = -extent;
+    sc.right = extent;
+    sc.top = extent;
+    sc.bottom = -extent;
+    sc.near = 2;
+    sc.far = 110;
+    sc.updateProjectionMatrix();
+    this.sun.shadow.needsUpdate = true;
+  }
+
+  private applyAtmosphere() {
+    const rendered = this.isRendered3d();
+    this.scene.environment = rendered ? this.envMap : null;
+    this.scene.environmentIntensity = rendered ? 0.65 : 0;
+    this.scene.fog = rendered ? this.fog : null;
+    this.sky.visible = rendered;
+    this.renderedGround.visible = rendered;
+    this.ground.visible = this.viewMode === "3d" && !rendered;
+    this.rim.visible = rendered;
+    this.sun.castShadow = this.viewMode === "3d";
+    this.renderer.toneMapping = rendered ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
+    this.renderer.toneMappingExposure = rendered ? 1.04 : 1.0;
+
+    if (rendered) {
+      this.hemi.color.setHex(0xdce9f8);
+      this.hemi.groundColor.setHex(0xb8ad9c);
+      this.hemi.intensity = 0.9;
+      (this.grid.material as THREE.Material).opacity = 0.18;
+    } else {
+      this.scene.background = new THREE.Color("#eef1f6");
+      this.hemi.color.setHex(0xffffff);
+      this.hemi.groundColor.setHex(0xaab3c2);
+      this.hemi.intensity = 1.05;
+      (this.grid.material as THREE.Material).opacity = 0.7;
+    }
+    this.updateSunPosition();
+    this.fitSunShadow();
+  }
 
   private requestRender = () => {
     this.needsRender = true;
@@ -615,7 +855,11 @@ export class BimEngine {
     if (this.flight) this.stepFlight();
     if (!this.needsRender) return;
     this.needsRender = false;
-    this.renderer.render(this.scene, this.camera);
+    if (this.isRendered3d() && this.composer && !this.fastNav && this.entries.size > 0) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
   };
 
   /** Animate the camera to `goal` (ease-in-out), or jump when `animate` is false. */
@@ -692,6 +936,8 @@ export class BimEngine {
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
     this.renderer.setSize(w, h, true);
+    this.composer?.setSize(w, h);
+    this.gtaoPass?.setSize(w, h);
     const aspect = w / h;
     this.persp.aspect = aspect;
     this.persp.updateProjectionMatrix();
@@ -777,8 +1023,9 @@ export class BimEngine {
       if (isWall(el)) {
         const siblings = wallsByLevel.get(el.levelId) ?? [];
         const ops = hosted.get(el.id) ?? [];
-        key = JSON.stringify([el, ops, level.elevation, wallExtensions(el, siblings)]);
-        build = () => buildWall(el, ops, siblings, level);
+        const wallColor = el.typeId === "brick-300" ? this.state.buildingColor : undefined;
+        key = JSON.stringify([el, ops, level.elevation, wallExtensions(el, siblings), wallColor]);
+        build = () => buildWall(el, ops, siblings, level, wallColor);
       } else if (isColumn(el)) {
         key = JSON.stringify([el, level.elevation]);
         build = () => buildColumn(el, level);
@@ -856,6 +1103,8 @@ export class BimEngine {
     for (const e of this.entries.values()) box.expandByObject(e.object);
     if (box.isEmpty()) box.set(new THREE.Vector3(-5, 0, -5), new THREE.Vector3(5, 3, 5));
     this.bounds.copy(box);
+    this.fitSunShadow();
+    this.updateSunPosition();
   }
 
   // ---- sections
@@ -1016,7 +1265,8 @@ export class BimEngine {
             ? { color: 0x3b82f6, intensity: 0.16 }
             : null;
       const ghost = style === "ghost" ? ghostFactor : null;
-      const look = `${style}|${clip.key}|${highlight ? highlight.color : "-"}|${this.fastNav ? 1 : 0}`;
+      const showEdges = !this.isRendered3d() && style !== "ghost" && !this.fastNav;
+      const look = `${style}|${clip.key}|${highlight ? highlight.color : "-"}|${this.fastNav ? 1 : 0}|${showEdges ? 1 : 0}`;
       if (!force && entry.look === look) continue;
       entry.look = look;
       entry.style = style;
@@ -1034,8 +1284,8 @@ export class BimEngine {
           clipKey: clip.key,
           clipPlanes: clip.planes,
         });
-        // Ghosted elements drop their outlines (x-ray); fast-nav hides them too.
-        edge.line.visible = style !== "ghost" && !this.fastNav;
+        // Rendered 3D mode relies on PBR + AO rather than crease outlines.
+        edge.line.visible = showEdges;
       }
     }
   }

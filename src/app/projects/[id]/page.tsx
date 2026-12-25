@@ -22,6 +22,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ id: st
       initialRegion={meta?.region}
       initialBrief={meta?.brief}
       initialViewpoints={meta?.viewpoints}
+      initialBuildingColor={meta?.buildingColor}
     />
   );
 }

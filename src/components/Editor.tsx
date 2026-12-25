@@ -22,6 +22,7 @@ import {
   Maximize,
   MousePointer2,
   Box as CubeIcon,
+  Palette,
   PanelRightClose,
   PanelRightOpen,
   Plug,
@@ -32,6 +33,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Sun,
   Table2,
   Tag,
   TriangleAlert,
@@ -58,6 +60,7 @@ import type {
   ItemCategory,
   Level,
   LevelMode,
+  RenderStyle,
   SectionAxis,
   SectionCut,
   ServiceSystem,
@@ -67,7 +70,9 @@ import type {
   ViewMode,
 } from "@/lib/bim/types";
 import {
+  DEFAULT_BUILDING_COLOR,
   DEVICE_TYPES,
+  EARTHY_BUILDING_COLORS,
   OPENING_PRESETS,
   RUN_TYPES,
   WALL_TYPES,
@@ -156,6 +161,8 @@ interface Props {
   initialBrief?: ProjectBrief | null;
   /** Saved viewpoints stored with the project. */
   initialViewpoints?: SavedViewpoint[];
+  /** Selected earthy colour for default exterior walls (`brick-300`). */
+  initialBuildingColor?: string | null;
 }
 
 export default function Editor({
@@ -166,6 +173,7 @@ export default function Editor({
   initialRegion,
   initialBrief,
   initialViewpoints,
+  initialBuildingColor,
 }: Props) {
   // ------------------------------------------------------------------ model + history
   const [model, setModel] = useState<BimModel>(initialModel);
@@ -189,6 +197,12 @@ export default function Editor({
   /** Building-regulations region the project is checked against; saved with the metadata. */
   const [region, setRegion] = useState<RegionCode>(initialRegion ?? DEFAULT_REGION);
   const regionRef = useRef<RegionCode>(initialRegion ?? DEFAULT_REGION);
+  /** Earthy colour applied to the default exterior walls (`brick-300`). */
+  const [buildingColor, setBuildingColor] = useState<string>(
+    initialBuildingColor ?? DEFAULT_BUILDING_COLOR,
+  );
+  const buildingColorRef = useRef<string>(initialBuildingColor ?? DEFAULT_BUILDING_COLOR);
+  const [colorPickerOpen, setColorPickerOpen] = useState(false);
   /** Project brief (what the client asked for); saved with the metadata, null when none. */
   const [brief, setBrief] = useState<ProjectBrief | null>(initialBrief ?? null);
   const briefRef = useRef<ProjectBrief | null>(initialBrief ?? null);
@@ -297,7 +311,13 @@ export default function Editor({
           body: JSON.stringify({
             name,
             model,
-            meta: { ...(sheetMeta ?? {}), region, viewpoints, ...(brief ? { brief } : {}) },
+            meta: {
+              ...(sheetMeta ?? {}),
+              region,
+              viewpoints,
+              buildingColor,
+              ...(brief ? { brief } : {}),
+            },
           }),
         });
         if (!res.ok) throw new Error("save failed");
@@ -309,7 +329,7 @@ export default function Editor({
       }
     }, 900);
     return () => clearTimeout(timer);
-  }, [model, name, projectId, sheetMeta, region, viewpoints, brief]);
+  }, [model, name, projectId, sheetMeta, region, viewpoints, buildingColor, brief]);
 
   // Flush unsaved edits if the editor is closed (e.g. navigating back to the project list).
   useEffect(() => {
@@ -326,6 +346,7 @@ export default function Editor({
             ...(sheetMetaRef.current ?? {}),
             region: regionRef.current,
             viewpoints: viewpointsRef.current,
+            buildingColor: buildingColorRef.current,
             ...(briefRef.current ? { brief: briefRef.current } : {}),
           },
         }),
@@ -345,6 +366,8 @@ export default function Editor({
   // ------------------------------------------------------------------ UI state
   const [tool, setTool] = useState<ToolId>("select");
   const [viewMode, setViewMode] = useState<ViewMode>("3d");
+  const [renderStyle, setRenderStyle] = useState<RenderStyle>("rendered");
+  const [sunTime, setSunTime] = useState<number>(14.5);
   const [levelMode, setLevelMode] = useState<LevelMode>("all");
   /** Discipline lens – editor-local view state, like viewMode (never saved). */
   const [discipline, setDiscipline] = useState<Discipline>("all");
@@ -544,6 +567,9 @@ export default function Editor({
       sections,
       hiddenIds,
       showLabels,
+      renderStyle,
+      sunTime,
+      buildingColor,
       restoreView,
     }),
     [
@@ -559,6 +585,9 @@ export default function Editor({
       sections,
       hiddenIds,
       showLabels,
+      renderStyle,
+      sunTime,
+      buildingColor,
       restoreView,
     ],
   );
@@ -1164,6 +1193,95 @@ export default function Editor({
               { value: "plan", label: <><LayoutGrid size={13} /> Plan</>, title: "Floor plan (cut at 1.2 m)" },
             ]}
           />
+          {viewMode === "3d" && (
+            <>
+              <Segmented
+                value={renderStyle}
+                onChange={setRenderStyle}
+                options={[
+                  { value: "rendered", label: "Rendered", title: "PBR materials, IBL, sky & ambient occlusion" },
+                  { value: "drafting", label: "Drafting", title: "Crisp CAD edges & flat drafting light" },
+                ]}
+              />
+              {renderStyle === "rendered" && (
+                <label
+                  title="Sun time of day"
+                  className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600"
+                >
+                  <Sun size={13} className="shrink-0 text-amber-500" />
+                  <input
+                    type="range"
+                    min={6.5}
+                    max={18.5}
+                    step={0.25}
+                    value={sunTime}
+                    onChange={(e) => setSunTime(Number(e.target.value))}
+                    aria-label="Sun time of day"
+                    className="h-1 w-16 cursor-pointer accent-amber-500"
+                  />
+                  <span className="w-9 tabular-nums text-slate-500">
+                    {`${String(Math.floor(sunTime)).padStart(2, "0")}:${String(
+                      Math.round((sunTime % 1) * 60),
+                    ).padStart(2, "0")}`}
+                  </span>
+                </label>
+              )}
+              <div className="relative">
+                <button
+                  type="button"
+                  title="Exterior building colour"
+                  aria-expanded={colorPickerOpen}
+                  onClick={() => setColorPickerOpen((v) => !v)}
+                  className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+                >
+                  <Palette size={13} className="shrink-0 text-slate-500" />
+                  <span
+                    className="h-3.5 w-3.5 rounded-sm border border-black/15"
+                    style={{ backgroundColor: buildingColor }}
+                  />
+                </button>
+                {colorPickerOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Exterior building colours"
+                    className="absolute left-0 top-full z-40 mt-1.5 w-52 rounded-lg border border-slate-200 bg-white p-2.5 shadow-lg"
+                  >
+                    <p className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                      Exterior colour
+                    </p>
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {EARTHY_BUILDING_COLORS.map((c) => {
+                        const active = buildingColor === c.hex;
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            title={c.name}
+                            aria-label={c.name}
+                            onClick={() => {
+                              setBuildingColor(c.hex);
+                              buildingColorRef.current = c.hex;
+                              setSaveState("pending");
+                              version.current += 1;
+                              setColorPickerOpen(false);
+                            }}
+                            className={`h-7 w-full rounded-md border transition ${
+                              active
+                                ? "scale-105 border-blue-500 ring-2 ring-blue-500/30"
+                                : "border-black/15 hover:scale-105 hover:border-slate-400"
+                            }`}
+                            style={{ backgroundColor: c.hex }}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
           <button
             type="button"
             title="Zoom to fit"

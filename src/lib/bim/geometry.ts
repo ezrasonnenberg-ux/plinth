@@ -27,6 +27,7 @@ import {
   wallExtensions,
   wallVector,
 } from "./rules";
+import { getTextureSet, surfaceForWallType, type SurfaceId } from "./textures";
 
 /**
  * Parametric geometry generators: BIM parameters in -> Three.js objects out.
@@ -69,6 +70,75 @@ function stdMat(color: string, overrides: THREE.MeshStandardMaterialParameters =
   });
   mat.userData.shared = true;
   stdCache.set(key, mat);
+  return mat;
+}
+
+/**
+ * Shared PBR material driven by a procedural texture set (albedo, bump,
+ * roughness). Falls back to a flat `stdMat` outside the browser (SSR).
+ */
+function pbrMat(
+  surface: SurfaceId,
+  fallbackColor: string,
+  overrides: THREE.MeshStandardMaterialParameters = {},
+  tint = "#ffffff",
+) {
+  const tex = getTextureSet(surface);
+  if (!tex) return stdMat(tint !== "#ffffff" ? tint : fallbackColor, overrides);
+  const key = `pbr:${surface}|${tint}|${JSON.stringify(overrides)}`;
+  const hit = stdCache.get(key);
+  if (hit) return hit;
+  const mat = new THREE.MeshStandardMaterial({
+    color: tint,
+    map: tex.map,
+    bumpMap: tex.bumpMap,
+    bumpScale: tex.bumpScale,
+    roughnessMap: tex.roughnessMap,
+    roughness: tex.roughness,
+    metalness: tex.metalness,
+    side: THREE.DoubleSide,
+    clipShadows: true,
+    ...overrides,
+  });
+  mat.userData.shared = true;
+  stdCache.set(key, mat);
+  return mat;
+}
+
+/** Material selector for structural catalogue items (steel, timber, concrete, masonry). */
+function itemMat(type: ItemType) {
+  if (type.material === "steel") {
+    return stdMat(type.color, { metalness: 0.78, roughness: 0.34, envMapIntensity: 1.15 });
+  }
+  if (type.material === "timber") {
+    return pbrMat("timber", type.color);
+  }
+  if (type.material === "masonry") {
+    return pbrMat("block", type.color);
+  }
+  return pbrMat("concrete", type.color);
+}
+
+let glassCache: THREE.MeshPhysicalMaterial | null = null;
+function glassMat() {
+  if (glassCache) return glassCache;
+  const mat = new THREE.MeshPhysicalMaterial({
+    color: "#cfe6f7",
+    transparent: true,
+    opacity: 0.42,
+    roughness: 0.06,
+    metalness: 0.05,
+    ior: 1.5,
+    reflectivity: 0.9,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
+    envMapIntensity: 1.45,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+    clipShadows: true,
+  });
+  mat.userData.shared = true;
+  glassCache = mat;
   return mat;
 }
 
@@ -228,18 +298,11 @@ function buildOpening(
 
   if (opening.type === "window") {
     group.add(box(openingWidth, frameWidth, frameDepth + 0.06, frameMaterial, 0, frameWidth / 2, 0));
-    const glassMaterial = stdMat("#8fc3e8", {
-      transparent: true,
-      opacity: 0.35,
-      roughness: 0.05,
-      metalness: 0.1,
-      depthWrite: false,
-    });
     const pane = box(
       openingWidth - frameWidth * 2,
       openingHeight - frameWidth * 2,
-      0.015,
-      glassMaterial,
+      0.018,
+      glassMat(),
       0,
       openingHeight / 2,
       0,
@@ -255,11 +318,11 @@ function buildOpening(
       group.add(box(openingWidth - frameWidth * 2, 0.04, 0.05, frameMaterial, 0, openingHeight * 0.62, 0));
     }
   } else {
-    const leafMaterial = stdMat("#8b5e3c", { roughness: 0.6 });
+    const leafMaterial = pbrMat("timber", "#8b5e3c", { roughness: 0.65 });
     group.add(
       box(openingWidth - frameWidth * 2, openingHeight - frameWidth, 0.045, leafMaterial, 0, (openingHeight - frameWidth) / 2, 0),
     );
-    const handleMaterial = stdMat("#c9a227", { metalness: 0.8, roughness: 0.3 });
+    const handleMaterial = stdMat("#c9a227", { metalness: 0.9, roughness: 0.22, envMapIntensity: 1.25 });
     group.add(
       box(0.12, 0.025, 0.07, handleMaterial, openingWidth / 2 - frameWidth - 0.12, 1.0, 0, false),
     );
@@ -283,6 +346,7 @@ export function buildWall(
   openings: OpeningEl[],
   sameLevelWalls: WallEl[],
   level: Level,
+  buildingColor?: string,
 ): THREE.Group {
   const group = new THREE.Group();
   group.userData = { elementId: wall.id, kind: "wall" };
@@ -339,7 +403,9 @@ export function buildWall(
 
   const geo = new THREE.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false, steps: 1 });
   geo.translate(0, 0, -thickness / 2);
-  const mesh = new THREE.Mesh(geo, stdMat(wallType.color));
+  const surface = surfaceForWallType(wallType.id);
+  const tint = wallType.id === "brick-300" ? (buildingColor ?? wallType.color) : "#ffffff";
+  const mesh = new THREE.Mesh(geo, pbrMat(surface, tint, {}, tint));
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   addEdges(mesh);
@@ -365,7 +431,7 @@ export function buildColumn(
   group.userData = { elementId: column.id, kind: "column" };
   group.position.set(column.position[0], level.elevation, column.position[1]);
   if (column.width <= 0.01 || column.depth <= 0.01 || column.height <= 0.01) return group;
-  const material = stdMat(type.color);
+  const material = itemMat(type);
   if (type.shape === "round") {
     const radius = Math.min(column.width, column.depth) / 2;
     const mesh = new THREE.Mesh(
@@ -533,7 +599,7 @@ export function buildMember(
   );
   // The ghost variant gets its own translucent material so the shared solid
   // material of placed members is never mutated by the routing preview.
-  const base = stdMat(type.color);
+  const base = itemMat(type);
   const mesh = new THREE.Mesh(
     geometry,
     opts.ghost !== undefined ? materialFor(base, { ghost: opts.ghost }) : base,
@@ -569,7 +635,7 @@ export function buildComponent(
   if (component.width <= 0.005 || component.depth <= 0.005 || component.height <= 0.005) {
     return group;
   }
-  const material = stdMat(type.color);
+  const material = itemMat(type);
   if (type.shape === "round") {
     const radius = Math.min(component.width, component.depth) / 2;
     const mesh = new THREE.Mesh(
@@ -598,7 +664,7 @@ export function buildSlab(slab: SlabEl, level: Level): THREE.Group {
   const shape = new THREE.Shape(slab.points.map((p) => new THREE.Vector2(p[0], -p[1])));
   const geo = new THREE.ExtrudeGeometry(shape, { depth: slab.thickness, bevelEnabled: false });
   geo.rotateX(-Math.PI / 2);
-  const mesh = new THREE.Mesh(geo, stdMat("#d8d4cb"));
+  const mesh = new THREE.Mesh(geo, pbrMat("slab", "#d8d4cb"));
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   addEdges(mesh, 30, 0.45);
@@ -607,7 +673,11 @@ export function buildSlab(slab: SlabEl, level: Level): THREE.Group {
   return group;
 }
 
-/** Hipped roof: triangles from the eave polygon up to a single apex. */
+/**
+ * Hipped roof: triangles from the eave polygon up to a single apex, with
+ * slope-aligned UVs for slate/tile textures plus a solid fascia band and
+ * soffit underside so eaves look substantial from eye level.
+ */
 export function buildRoof(roof: RoofEl, level: Level): THREE.Group {
   const group = new THREE.Group();
   group.userData = { elementId: roof.id, kind: "roof" };
@@ -616,33 +686,68 @@ export function buildRoof(roof: RoofEl, level: Level): THREE.Group {
 
   const eavePolygon = offsetPolygon(roof.points, roof.overhang);
   const centroid = polygonCentroid(roof.points);
-  const positions: number[] = [];
-  /** Push one (x, y, z) vertex straight into the interleaved position buffer. */
-  const pushVertex = (p: Vec2, y: number) => positions.push(p[0], y, p[1]);
+  const fasciaH = 0.16;
 
-  // top surface (winding chosen so normals face up and outward)
+  // ---- top slopes with slope-aligned UVs in metres
+  const topPositions: number[] = [];
+  const topUvs: number[] = [];
   for (let i = 0; i < eavePolygon.length; i++) {
-    const vertex = eavePolygon[i];
-    const nextVertex = eavePolygon[(i + 1) % eavePolygon.length];
-    pushVertex(vertex, 0);
-    positions.push(centroid[0], roof.rise, centroid[1]);
-    pushVertex(nextVertex, 0);
-  }
-  // underside, so the roof reads as solid from below
-  for (let i = 1; i < eavePolygon.length - 1; i++) {
-    pushVertex(eavePolygon[0], 0);
-    pushVertex(eavePolygon[i + 1], 0);
-    pushVertex(eavePolygon[i], 0);
-  }
+    const v0 = eavePolygon[i];
+    const v1 = eavePolygon[(i + 1) % eavePolygon.length];
+    const ex = v1[0] - v0[0];
+    const ez = v1[1] - v0[1];
+    const edgeLen = Math.hypot(ex, ez) || 1;
+    const ux = ex / edgeLen;
+    const uz = ez / edgeLen;
 
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-  geo.computeVertexNormals();
-  const mesh = new THREE.Mesh(geo, stdMat("#5f6874", { roughness: 0.75 }));
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
-  addEdges(mesh, 12, 0.5);
-  group.add(mesh);
+    const ax = centroid[0] - v0[0];
+    const az = centroid[1] - v0[1];
+    const apexU = ax * ux + az * uz;
+    // Perpendicular distance in plan from eave edge to apex
+    const perp = Math.abs(ax * -uz + az * ux);
+    const slopeV = Math.hypot(perp, roof.rise);
+
+    // Winding chosen so normals face up and outward
+    topPositions.push(v0[0], 0, v0[1], centroid[0], roof.rise, centroid[1], v1[0], 0, v1[1]);
+    topUvs.push(0, 0, apexU, slopeV, edgeLen, 0);
+  }
+  const topGeo = new THREE.BufferGeometry();
+  topGeo.setAttribute("position", new THREE.Float32BufferAttribute(topPositions, 3));
+  topGeo.setAttribute("uv", new THREE.Float32BufferAttribute(topUvs, 2));
+  topGeo.computeVertexNormals();
+  const topMesh = new THREE.Mesh(topGeo, pbrMat("roof", "#5f6874", { roughness: 0.72 }));
+  topMesh.castShadow = true;
+  topMesh.receiveShadow = true;
+  addEdges(topMesh, 12, 0.5);
+  group.add(topMesh);
+
+  // ---- fascia band around eave perimeter + soffit underside
+  const trimPositions: number[] = [];
+  const pushV = (x: number, y: number, z: number) => trimPositions.push(x, y, z);
+  for (let i = 0; i < eavePolygon.length; i++) {
+    const a = eavePolygon[i];
+    const b = eavePolygon[(i + 1) % eavePolygon.length];
+    pushV(a[0], 0, a[1]);
+    pushV(b[0], 0, b[1]);
+    pushV(b[0], -fasciaH, b[1]);
+    pushV(a[0], 0, a[1]);
+    pushV(b[0], -fasciaH, b[1]);
+    pushV(a[0], -fasciaH, a[1]);
+  }
+  for (let i = 1; i < eavePolygon.length - 1; i++) {
+    pushV(eavePolygon[0][0], -fasciaH, eavePolygon[0][1]);
+    pushV(eavePolygon[i + 1][0], -fasciaH, eavePolygon[i + 1][1]);
+    pushV(eavePolygon[i][0], -fasciaH, eavePolygon[i][1]);
+  }
+  const trimGeo = new THREE.BufferGeometry();
+  trimGeo.setAttribute("position", new THREE.Float32BufferAttribute(trimPositions, 3));
+  trimGeo.computeVertexNormals();
+  const trimMesh = new THREE.Mesh(trimGeo, stdMat("#f1f0ec", { roughness: 0.72 }));
+  trimMesh.castShadow = true;
+  trimMesh.receiveShadow = true;
+  addEdges(trimMesh, 25, 0.45);
+  group.add(trimMesh);
+
   return group;
 }
 

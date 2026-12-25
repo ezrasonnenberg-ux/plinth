@@ -24,8 +24,34 @@ export interface WallType {
   color: string;
 }
 
+export interface BuildingColorOption {
+  id: string;
+  name: string;
+  hex: string;
+}
+
+/** 10 curated earthy exterior finishes for the default building walls. */
+export const EARTHY_BUILDING_COLORS: BuildingColorOption[] = [
+  { id: "limestone", name: "Limestone", hex: "#ddd5c7" },
+  { id: "chalk", name: "Warm Chalk", hex: "#e9e3d8" },
+  { id: "sandstone", name: "Sandstone", hex: "#d2be9f" },
+  { id: "travertine", name: "Travertine", hex: "#c6b69d" },
+  { id: "greige", name: "Greige", hex: "#b7afa2" },
+  { id: "clay", name: "Putty Clay", hex: "#c2a894" },
+  { id: "terracotta", name: "Terracotta", hex: "#b97d63" },
+  { id: "sage", name: "Sage Moss", hex: "#9ea894" },
+  { id: "olive", name: "Slate Olive", hex: "#878d7e" },
+  { id: "charcoal", name: "Charcoal Earth", hex: "#5f5a53" },
+];
+
+export const DEFAULT_BUILDING_COLOR = EARTHY_BUILDING_COLORS[0].hex;
+
+export function isEarthyBuildingColor(v: unknown): v is string {
+  return typeof v === "string" && EARTHY_BUILDING_COLORS.some((c) => c.hex === v);
+}
+
 export const WALL_TYPES: WallType[] = [
-  { id: "brick-300", name: "Exterior – Brick 300", thickness: 0.3, color: "#b87a5e" },
+  { id: "brick-300", name: "Exterior – Brick 300", thickness: 0.3, color: DEFAULT_BUILDING_COLOR },
   { id: "concrete-200", name: "Structural – Concrete 200", thickness: 0.2, color: "#b4b8be" },
   { id: "block-200", name: "Masonry – Block 200", thickness: 0.2, color: "#d6c7a8" },
   { id: "partition-100", name: "Interior – Partition 100", thickness: 0.1, color: "#efebe3" },
@@ -438,6 +464,7 @@ export type ToolId =
   | "measure"
   | "section";
 export type ViewMode = "3d" | "plan";
+export type RenderStyle = "rendered" | "drafting";
 export type LevelMode = "all" | "ghost" | "active";
 
 /** Axis of a user-defined section cut. */

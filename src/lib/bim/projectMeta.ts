@@ -1,6 +1,7 @@
 import { DEFAULT_REGION, isRegionCode, type RegionCode } from "@/lib/code/jurisdictions";
 import { parseProjectBrief, type ProjectBrief } from "./brief";
 import { parseSheetMeta, type SheetMeta } from "./drawings/types";
+import { isEarthyBuildingColor } from "./types";
 import { parseViewpoints, type SavedViewpoint } from "./viewpoints";
 
 /**
@@ -18,6 +19,8 @@ export interface ProjectMeta extends SheetMeta {
   viewpoints?: SavedViewpoint[];
   /** What the client asked for when the project was created. */
   brief?: ProjectBrief;
+  /** Selected earthy colour hex for the default exterior walls. */
+  buildingColor?: string;
 }
 
 /**
@@ -38,6 +41,7 @@ export function parseProjectMeta(raw: unknown): Partial<ProjectMeta> | null {
   if (viewpoints.length > 0) meta.viewpoints = viewpoints;
   const brief = parseProjectBrief(record.brief);
   if (brief) meta.brief = brief;
+  if (isEarthyBuildingColor(record.buildingColor)) meta.buildingColor = record.buildingColor;
   return meta;
 }
 
